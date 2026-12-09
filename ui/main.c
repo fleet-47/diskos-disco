@@ -1821,6 +1821,7 @@ void app_launch(const char *exec){
     }
     if(!strcmp(exec, APP_BUILTIN_SHELF)){discshelf_landing();return;}
     if(!strcmp(exec, APP_BUILTIN_RUNNER)){runner_landing();return;}
+    if(!strcmp(exec, APP_BUILTIN_READER)){reader_landing();return;}
     if(!strcmp(exec, APP_BUILTIN_SPHERE)){ sphere_ui_landing(); return; }   /* built in: a screen of mq_ui */
     if(!strcmp(exec, APP_BUILTIN_STATS)){
         stats_landing();
@@ -3990,7 +3991,7 @@ int main(int argc, char **argv){
                 if(!pk_down) pk_saved = 0;
                 else if(!pk_saved && lv_tick_elaps(pk_since) >= (uint32_t)(hold > 2500 ? hold - 2500 : hold / 2)){
                     pk_saved = 1;
-                    stats_flush(); usage_save();
+                    stats_flush(); usage_save(); reader_save_position();
                     char *sync_argv[] = { "sync", NULL }; pid_t sp = 0;
                     if(pk_sync <= 0 && command_spawn(&sp, sync_argv) == 0 && sp > 0) pk_sync = sp;
                     fprintf(stderr, "power key held: saved and flushed before the player's power-off\n"); fflush(stderr);
@@ -4133,6 +4134,7 @@ int main(int argc, char **argv){
         polls_set_paused(bl_state == 2);
         int was_screen_off=g_screen_off;
         g_screen_off = (bl_state == 2);
+        if(!was_screen_off && g_screen_off && screen_current() == SCR_READER) reader_save_position();   /* the screen went off while reading */
         if(was_screen_off && !g_screen_off)ui_clock_refresh();
         if(th_zune()&&was_screen_off!=g_screen_off){void zsaver_set_visible(int);zsaver_set_visible(!g_screen_off&&screen_current()==SCR_SAVER);quicksettings_zune_visible(!g_screen_off&&screen_current()==SCR_QUICK);}
         /* A's day/night appearance switches at an idle boundary, preserving the user's manual variant. */

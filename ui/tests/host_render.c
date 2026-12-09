@@ -1806,6 +1806,7 @@ int main(int argc, char **argv){
         else if(!strcmp(page,"search")){if(getenv("SEARCH_RECENT")){cfg_set_str("search_r1","boris");cfg_set_str("search_r2","alpha band");cfg_set_str("search_r3","northern");}scr=SCR_SEARCH;}
         else if(!strcmp(page,"battery")){void usage_demo(int);scr=SCR_USAGE;screen_show(scr);usage_demo(getenv("CHG")!=NULL);}
         else if(!strcmp(page,"discoopts")){void settings_open_disco(void);setlist_open("Display");scr=SCR_SETLIST;screen_show(scr);settings_open_disco();}
+        else if(!strcmp(page,"reader")){reader_open();scr=SCR_READER;}   /* READER_FILE: a .md in /tmp/sdcard; READER_NEXT: then Next */
         else if(!strncmp(page,"scr",3)){scr=atoi(page+3);}
         else if(!strcmp(page,"weather")){void weather_demo(void);scr=SCR_WEATHER;screen_show(scr);if(!getenv("WX_EMPTY"))weather_demo();if(getenv("WX_LOCATION")){lv_obj_t*l=find_text(screen_get_root(scr),"Amsterdam");assert(l);lv_label_set_text(l,getenv("WX_LOCATION"));assert(lv_obj_get_width(l)==272&&lv_label_get_long_mode(l)==LV_LABEL_LONG_DOT);}}
         else if(!strcmp(page,"low")){home_set_status(10,0,1,1);void usage_note_battery(int,int);usage_note_battery(10,0);}else if(!strcmp(page,"charging"))home_set_status(67,1,1,1);
@@ -1820,6 +1821,8 @@ int main(int argc, char **argv){
         screen_show(scr);
         if(th_zune())zune_status_refresh();
         if(getenv("FB_FIXTURE")){folderbrowser_open();nav_wait(500);if(getenv("FB_SCROLL")){lv_obj_t *list=NULL;lv_obj_t*r=screen_get_root(SCR_FOLDER);for(uint32_t i=0;i<lv_obj_get_child_count(r);i++){lv_obj_t*c=lv_obj_get_child(r,i);if(lv_obj_get_scroll_dir(c)==LV_DIR_VER&&lv_obj_get_y(c)==124){list=c;break;}}assert(list);lv_obj_scroll_to_y(list,atoi(getenv("FB_SCROLL")),LV_ANIM_OFF);nav_wait(500);}}
+        if(!strcmp(page,"reader")&&getenv("READER_FILE")){void reader_test_open(const char*);void reader_test_next(void);
+            reader_test_open(getenv("READER_FILE"));nav_wait(1500);if(getenv("READER_NEXT")){reader_test_next();nav_wait(1500);}}
         if(getenv("ZUNE_CONFIRM")){void system_preview_confirmation(int);system_preview_confirmation(atoi(getenv("ZUNE_CONFIRM")));nav_wait(150);}
         if(getenv("REVIEW_ZUNE_USB")){
             void modes_test_output_route(int);screen_show(SCR_WORKMODE);nav_wait(100);lv_obj_t*root=screen_get_root(SCR_WORKMODE);

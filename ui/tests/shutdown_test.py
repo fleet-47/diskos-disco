@@ -34,6 +34,7 @@ static char message[128];
 int power_supported(void){return supported;}
 void ui_shutdown_screen(void){assert(order==0);order=1;shown++;}
 void usage_save(void){assert(order==1);order=2;saves++;}
+void reader_save_position(void){assert(order==2);}
 void ui_shutdown_hide(void){hidden++;}
 void ui_toast(const char *m){snprintf(message,sizeof message,"%s",m);}
 static void real_quiesce_begin(void *c){(void)c;assert(order==2);order=3;}

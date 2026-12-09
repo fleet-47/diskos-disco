@@ -26,6 +26,8 @@ bundles. See `../NOTICE.md` for the component->license mapping and the static-li
 | musl libc (static in diskOS UI `mq_ui`) | MIT | [`MIT-musl.txt`](MIT-musl.txt) |
 | SQLite (amalgamation in `mq_ui`) | Public domain | https://sqlite.org/copyright.html (no license text required) |
 | Monocypher 4.0.2 (in `mq_ui`, MA Sendspin) | BSD-2-Clause or CC0-1.0 | [`BSD-2-Clause-CC0-Monocypher.txt`](BSD-2-Clause-CC0-Monocypher.txt) (verbatim LICENCE.md) |
+| lv_markdown, commit 77ec2c0 (in `mq_ui`, Reader) | MIT | [`MIT-lv_markdown.txt`](MIT-lv_markdown.txt) (verbatim LICENCE.txt) |
+| md4c (in `mq_ui`, bundled with lv_markdown) | MIT | [`MIT-md4c.txt`](MIT-md4c.txt) (from the `md4c.h` header) |
 | dr_flac 0.13.4 (in `mq_ui`, MA Sendspin FLAC) | Public domain (Unlicense) or MIT-0 | text at the end of `../ui/vendor/dr_flac/dr_flac.h` |
 | QR Code generator, Nayuki (via LVGL, in `mq_ui`) | MIT | [`MIT-qrcodegen.txt`](MIT-qrcodegen.txt) (verbatim from the LVGL source header) |
 | TJpgDec, ChaN (via LVGL, in `mq_ui`) | BSD-style | [`LICENSE-TJpgDec.txt`](LICENSE-TJpgDec.txt) (verbatim from the LVGL source header) |

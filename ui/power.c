@@ -307,6 +307,7 @@ int power_shutdown_request(void){
     ui_shutdown_screen();
     stats_flush();   /* the song playing now still counts */
     usage_save();
+    reader_save_position();   /* where the open book was left */
     int result = power_shutdown_begin(&o);
     if(result != 0) ui_shutdown_hide();
     return result;

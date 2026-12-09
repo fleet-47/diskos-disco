@@ -204,6 +204,7 @@ static void transition_core(int from, int to, int dir)
         lv_obj_add_flag(s_roots[i], LV_OBJ_FLAG_HIDDEN);
         root_rest(s_roots[i]);
         if (i == SCR_PLVIEW) plview_release();       /* fully hidden now: drop its song details (rebuilt on entry) */
+        if (i == SCR_READER) reader_release();       /* fully hidden: save where the file was left, free its page */
     }
     if (s_scrim) { lv_anim_delete(s_scrim, NULL); scrim_off(); }   /* scrim unused by zoom; keep clear */
 
@@ -313,6 +314,7 @@ void screen_back(void)
     if (s_current == SCR_SEARCH && (search_back_consumed() || search_back_to_landing())) return;   /* fork: results page -> back to the keyboard */
     if (s_current == SCR_SETLIST && settings_back_consumed()) return;
     if (s_current == SCR_STATS && stats_back_consumed()) return;
+    if (s_current == SCR_READER && reader_back_consumed()) return;   /* Reader: document -> folder -> up */
     if (s_current == SCR_SHELF && discshelf_back_consumed()) return;
     if (s_current == SCR_SPHERE && sphere_ui_back_consumed()) return;   /* SongSphere: up one page */          /* Stats: Wrapped / top 15 -> the list */   /* Disco Options -> Display */
     if (s_sp <= 0) return;
@@ -419,6 +421,7 @@ void screens_init(void)
     s_roots[SCR_SPHERE]    = screen_make_root(parent);
     s_roots[SCR_SHELF] = screen_make_root(parent);
     s_roots[SCR_RUNNER] = screen_make_root(parent);
+    s_roots[SCR_READER] = screen_make_root(parent);
     s_roots[SCR_UPNEXT] = screen_make_root(parent);
     s_roots[SCR_DATETIME] = screen_make_root(parent);
 
@@ -459,6 +462,7 @@ void screens_init(void)
     sphere_ui_create(s_roots[SCR_SPHERE]);
     discshelf_create(s_roots[SCR_SHELF]);
     runner_create(s_roots[SCR_RUNNER]);
+    reader_create(s_roots[SCR_READER]);
     search_create(s_roots[SCR_SEARCH]);
     saver_create(s_roots[SCR_SAVER]);
     quicksettings_create(s_roots[SCR_QUICK]);

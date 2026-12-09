@@ -1,0 +1,13 @@
+# Linux image that builds the diskOS Disco! mq_ui with Disco's published compiler.
+# Ubuntu 24.04: the published compiler's x86_64 programs need glibc 2.38.
+# make and python3 are what ui/Makefile calls; git lets ui/tools/build_device.py list the tracked files.
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends make python3 git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# The compiler archive is put in the build context by `nix run .#image`. ADD unpacks it to
+# /opt/mipsel-n2008-musl-cross, the path Disco's own ui/Dockerfile uses.
+ADD toolchain.tar.xz /opt/
+
+WORKDIR /src

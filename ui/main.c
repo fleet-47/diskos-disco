@@ -2456,6 +2456,10 @@ void app_launch(const char *exec) {
         runner_landing();
         return;
     }
+    if (!strcmp(exec, APP_BUILTIN_READER)) {
+        reader_landing();
+        return;
+    }
     if (!strcmp(exec, APP_BUILTIN_SPHERE)) {
         sphere_ui_landing();
         return;
@@ -5237,6 +5241,7 @@ int main(int argc, char **argv) {
                     pk_saved = 1;
                     stats_flush();
                     usage_save();
+                    reader_save_position();
                     char *sync_argv[] = { "sync", NULL };
                     pid_t sp = 0;
                     if (pk_sync <= 0 && command_spawn(&sp, sync_argv) == 0 && sp > 0) pk_sync = sp;
@@ -5397,6 +5402,7 @@ int main(int argc, char **argv) {
         polls_set_paused(bl_state == 2);
         int was_screen_off = g_screen_off;
         g_screen_off = (bl_state == 2);
+        if (!was_screen_off && g_screen_off && screen_current() == SCR_READER) reader_save_position();   /* the screen went off while reading */
         if (was_screen_off && !g_screen_off) ui_clock_refresh();
         if (th_zune() && was_screen_off != g_screen_off) {
             zsaver_set_visible(!g_screen_off && screen_current() == SCR_SAVER);

@@ -35,6 +35,11 @@ APP_SRCS  := $(APP)/font_simple_nunito_28.c $(APP)/font_simple_nunito_32.c $(APP
 APP_SRCS += $(APP)/dunkel_theme.c $(APP)/dunkel_sheets.c $(APP)/font_dunkel_bold_24.c $(APP)/font_dunkel_bold_28.c $(APP)/font_dunkel_bold_32.c $(APP)/font_dunkel_semibold_18.c $(APP)/font_dunkel_medium_18.c $(APP)/font_dunkel_icons_22.c $(APP)/font_dunkel_icons_52.c $(APP)/font_dunkel_icons_26.c $(APP)/font_dunkel_icons_40.c
 APP_SRCS += $(APP)/runner.c
 APP_SRCS += $(APP)/volume_overlay.c
+# Reader (reader.c) with lv_markdown and its md4c (MIT, vendor/lv_markdown/README.md, patched for LVGL 9.2.2)
+APP_SRCS += $(APP)/reader.c $(APP)/reader_scan.c $(APP)/reader_store.c $(APP)/vendor/lv_markdown/src/lv_markdown.c \
+  $(APP)/vendor/lv_markdown/src/lv_markdown_style.c $(APP)/vendor/lv_markdown/deps/md4c/md4c.c
+$(APP)/reader.o $(APP)/vendor/lv_markdown/src/lv_markdown.o $(APP)/vendor/lv_markdown/src/lv_markdown_style.o $(APP)/vendor/lv_markdown/deps/md4c/md4c.o: \
+  CFLAGS += -I$(APP)/lvgl -I$(APP)/vendor/lv_markdown/src -I$(APP)/vendor/lv_markdown/deps/md4c
 APP_SRCS += $(APP)/discshelf/ui.c $(APP)/discshelf/landing.c $(APP)/discshelf/style.c $(APP)/discshelf/setup.c $(APP)/discshelf/lifecycle.c $(APP)/discshelf/engine.c $(APP)/discshelf/net.c $(APP)/discshelf/json.c $(APP)/discshelf/connection.c $(APP)/discshelf/smb.c $(APP)/discshelf/smb_publish.c
 # Monocypher (BSD-2-Clause / CC0, vendor/monocypher/README.md): X25519, ChaCha20-Poly1305 and SHA-512 for MA Sendspin
 APP_SRCS += $(APP)/vendor/monocypher/monocypher.c $(APP)/vendor/monocypher/monocypher-ed25519.c

@@ -3590,6 +3590,7 @@ int main(int argc, char **argv) {
             screen_show(scr);
             settings_open_disco();
         }
+        else if(!strcmp(page,"reader")){reader_open();scr=SCR_READER;}   /* READER_FILE: a .md in /tmp/sdcard; READER_NEXT: then Next */
         else if (!strncmp(page, "scr", 3)) {
             scr = atoi(page+3);
         }
@@ -3638,6 +3639,8 @@ int main(int argc, char **argv) {
                 nav_wait(500);
             }
         }
+        if(!strcmp(page,"reader")&&getenv("READER_FILE")){void reader_test_open(const char*);void reader_test_next(void);
+            reader_test_open(getenv("READER_FILE"));nav_wait(1500);if(getenv("READER_NEXT")){reader_test_next();nav_wait(1500);}}
         if (getenv("DK_SHEET")) {   /* Dunkel's sheets: 1 track menu, 2 + Add to playlist, 3 browse, 4 play mode */
             int k = atoi(getenv("DK_SHEET"));
             if (k == 1 || k == 2) dunkel_track_menu();

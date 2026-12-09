@@ -29,6 +29,22 @@ review: fileops_test apps_shortcut_test
 	./fileops_test
 	./apps_shortcut_test
 
+# Reader paging and positions (reader_scan.c, reader_store.c). Inputs stay outside the repo:
+#   make reader READER_BOOK=/path/book.md READER_SPEC=/path/spec-examples READER_STORE_DIR=/path/empty-dir
+MD4C := ../vendor/lv_markdown/deps/md4c/md4c.c
+reader_scan_test: reader_scan_test.c ../reader_scan.c ../reader_scan.h $(MD4C)
+	$(CC) $(CFLAGS) -I.. reader_scan_test.c ../reader_scan.c $(MD4C) -o $@
+reader_scan_small_test: reader_scan_test.c ../reader_scan.c ../reader_scan.h $(MD4C)
+	$(CC) $(CFLAGS) -DREADER_SMALL -DRS_CHUNK_BYTES=512 -DRS_CHUNK_LINES=16 -DRS_SEGMENT_MAX=200 -DRS_CHECKPOINTS=4 -DRS_SCAN_SLICE=300 \
+	  -I.. reader_scan_test.c ../reader_scan.c $(MD4C) -o $@
+reader_store_test: reader_store_test.c ../reader_store.c ../reader_store.h
+	$(CC) $(CFLAGS) -I.. reader_store_test.c ../reader_store.c -o $@
+.PHONY: reader
+reader: reader_scan_test reader_scan_small_test reader_store_test
+	READER_BOOK="$(READER_BOOK)" READER_SPEC="$(READER_SPEC)" READER_DOC2="$(READER_DOC2)" ./reader_scan_test
+	READER_BOOK="$(READER_BOOK)" READER_SPEC="$(READER_SPEC)" READER_DOC2="$(READER_DOC2)" ./reader_scan_small_test
+	READER_STORE_DIR="$(READER_STORE_DIR)" ./reader_store_test
+
 .PHONY: run clean
 run: config_test playstate_test battcycle_test
 	./config_test
@@ -38,4 +54,4 @@ run: config_test playstate_test battcycle_test
 	./battcycle_test
 
 clean:
-	rm -f config_test playstate_test battcycle_test fileops_test apps_shortcut_test
+	rm -f config_test playstate_test battcycle_test fileops_test apps_shortcut_test reader_scan_test reader_scan_small_test reader_store_test

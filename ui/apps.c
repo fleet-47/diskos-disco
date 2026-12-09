@@ -79,6 +79,12 @@ static void scan_apps(void) {
         snprintf(a->name, sizeof a->name, "Disc Shelf");
         snprintf(a->exec, sizeof a->exec, "%s", APP_BUILTIN_SHELF);
     }
+    {
+        app_t *a = &g_apps[g_napps++];
+        md5_hex("reader", 6, a->id);
+        snprintf(a->name, sizeof a->name, "Reader");
+        snprintf(a->exec, sizeof a->exec, "%s", APP_BUILTIN_READER);
+    }
     DIR *d = opendir(APPS_DIR);
     if (!d) return;
     struct dirent *de;

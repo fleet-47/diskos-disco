@@ -123,6 +123,10 @@ static void land_cb(lv_event_t *e) {
         runner_open();
         return;
     }
+    if (!strcmp(g_land_exec, APP_BUILTIN_READER)) {
+        reader_open();
+        return;
+    }
     if (!strcmp(g_land_exec, APP_BUILTIN_SPHERE)) {
         sphere_ui_open();
         return;

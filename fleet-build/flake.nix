@@ -51,7 +51,10 @@
       # Build mq_ui with Disco's own wrapper, ui/tools/build_device.py (docs/DEV_WORKFLOW.md).
       #   nix run .#build -- <disco source root> <output root> <candidate name> [jobs]
       # Objects are kept in <output root>/mips-cache; the binaries land in <output root>/<candidate name>.
+      # Starts the container services and builds the image first when they are not there yet.
       build = script "disco-build" ''
+        container system status >/dev/null 2>&1 || ${pkgs.lib.getExe start}
+        container image inspect ${image} >/dev/null 2>&1 || ${pkgs.lib.getExe mkImage}
         src=$(cd "$1" && pwd)
         mkdir -p "$2"
         out=$(cd "$2" && pwd)

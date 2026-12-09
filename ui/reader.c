@@ -526,7 +526,7 @@ void reader_create(lv_obj_t *root){
     lv_label_set_text(g_pct, "");
     lv_obj_set_style_text_font(g_pct, TF(UI_14), 0); lv_obj_set_style_text_color(g_pct, TC(ACCENT_PRIMARY), 0);
     lv_obj_set_style_text_align(g_pct, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(g_pct, 200); lv_obj_set_pos(g_pct, 80, 52);
+    lv_obj_set_width(g_pct, 200); lv_obj_set_pos(g_pct, 80, th_braun2() ? 66 : 52);   /* as appshelf.c: under the lower Braun 2.0 header */
     lv_obj_add_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
     g_doc = lv_obj_create(root);                               /* lyrics.c's scroll box */
     lv_obj_remove_style_all(g_doc);

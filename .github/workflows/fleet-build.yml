@@ -1,0 +1,59 @@
+# Fleet fork: builds mq_ui from this branch with Disco's published compiler, using Disco's own
+# ui/tools/build_device.py. Every push to `fleet` builds and keeps the result as a workflow artifact.
+# A `fleet-*` tag also publishes mq_ui, SHA256SUMS and the build manifest as a release.
+# The binary is unsigned: signing happens on the owner's Mac. No signing key is stored here.
+name: Fleet build
+
+on:
+  push:
+    branches: ["fleet"]
+    tags: ["fleet-*"]
+
+permissions:
+  contents: write
+
+env:
+  TOOLCHAIN_URL: https://github.com/zmd22/diskos-disco/releases/download/toolchain-gcc11.2/mipsel-n2008-musl-cross-gcc11.2.0-musl1.2.6-linux-x86_64.tar.xz
+  TOOLCHAIN_SHA256: 20a212c029f6da26c7545c5c96547cfa92a68d0df408a4943abbcc35a3ac49c6
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch and check Disco's published compiler
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/toolchain.tar.xz" "$TOOLCHAIN_URL"
+          echo "$TOOLCHAIN_SHA256  $RUNNER_TEMP/toolchain.tar.xz" | sha256sum -c -
+          sudo tar -xJf "$RUNNER_TEMP/toolchain.tar.xz" -C /opt
+
+      - name: Build mq_ui
+        run: |
+          set -euo pipefail
+          python3 ui/tools/build_device.py \
+            --toolchain /opt/mipsel-n2008-musl-cross \
+            --cache "$RUNNER_TEMP/mips-cache" --out "$RUNNER_TEMP/out" --jobs "$(nproc)"
+          cd "$RUNNER_TEMP/out"
+          sha256sum mq_ui > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mq_ui
+          path: |
+            ${{ runner.temp }}/out/mq_ui
+            ${{ runner.temp }}/out/SHA256SUMS
+            ${{ runner.temp }}/out/manifest.json
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"
+          gh release create "$GITHUB_REF_NAME" mq_ui SHA256SUMS manifest.json \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --notes "Unsigned mq_ui built from $GITHUB_SHA. Sign it on the Mac before installing."

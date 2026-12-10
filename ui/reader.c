@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Reader (SCR_READER): pick a Markdown file on the SD card and read it a page at a time.
+/* Reader (SCR_READER): pick a Markdown file on the SD card and read it a screen page at a time.
  *
  * The list browses /tmp/sdcard like Files (folderbrowser.c), showing folders and .md files and hiding names that
- * start with a dot. A file is read through reader_scan.c: one page (at most RS_CHUNK_BYTES of the file) is in memory
- * at a time, split into segments that each get their own lv_markdown widget, rendered a few per timer tick so the
- * main loop (and the queue hand-off, the screensaver, the player's state) keeps running. Every read is one SD lease
- * with the file opened and closed inside it; a file whose size or modification time changed is not read again.
- * Where each file was left is kept in /usr/data (reader_store.c) and the file reopens there. */
+ * start with a dot. An open file is the reader document (reader_doc.h): this screen gives it the page area, turns its
+ * pages from two tap zones (right half Next, left half Previous) and shows its progress. While a file is open the
+ * list's rows are dropped, so nothing animates behind the page, and built again when it closes. */
 #include "screens.h"
 #include "theme.h"
 #include "theme_kit.h"
@@ -14,9 +12,7 @@
 #include "vlist.h"
 #include "sdio.h"
 #include "crashlog.h"
-#include "reader_scan.h"
-#include "reader_store.h"
-#include "lv_markdown.h"
+#include "reader_doc.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -36,17 +32,22 @@
 #define RD_ROW_W       268
 #define RD_ROW_H       TH_ROW_H
 #define RD_TICK_MS     16                      /* the fill timer, as folderbrowser.c */
-#define RD_RENDER_TICK_BYTES 4096              /* segment bytes rendered per tick; needs measuring on the Disc */
+/* The page area, inside the round screen: y 78-302 under the header; its farthest corners are about 173 px from the
+ * centre, inside the 180 px circle with a margin (to be judged in the UX review). */
+#define RD_PAGE_X      58
+#define RD_PAGE_Y      78
+#define RD_PAGE_W      244
+#define RD_PAGE_H      224
+#define RD_ZONE_Y      72                      /* the tap zones: from under the header to the bottom, each half wide */
 
 /* ---- the file list (folderbrowser.c's scan and rows, folders and .md files only) ---------------------------------- */
 typedef struct { char name[RD_NAMELEN]; int is_dir; } rd_entry_t;
 static char        g_dir[RD_MAXPATH];
 static rd_entry_t *g_ent;
 static int         g_nent, g_ent_cap;
-static lv_obj_t   *g_root, *g_title, *g_list, *g_doc, *g_pct;
+static lv_obj_t   *g_root, *g_title, *g_list, *g_doc, *g_pct, *g_zone[2];
 static lv_timer_t *g_fill;                     /* list rows (folderbrowser.c fill timer) */
-static lv_timer_t *g_tick;                     /* page segments, then the Previous search */
-static int         g_fill_i;
+static int         g_fill_i, g_trunc;
 static curvelist_t g_cl;
 static vlist_t     g_vl;
 
@@ -73,7 +74,7 @@ static void scan_leased(void){
                 int nc = g_ent_cap ? g_ent_cap * 2 : 128;
                 if(nc > RD_MAX_ENTRIES) nc = RD_MAX_ENTRIES;
                 rd_entry_t *ne = realloc(g_ent, (size_t)nc * sizeof *g_ent);
-                if(!ne) break;
+                if(!ne){ g_trunc = 1; break; }
                 g_ent = ne; g_ent_cap = nc;
             }
             int is_dir;
@@ -104,8 +105,10 @@ static void fill_stop(void){ if(g_fill){ lv_timer_delete(g_fill); g_fill = NULL;
 static void list_scan(void){
     fill_stop();
     if(!sd_io_begin()){ g_nent = 0; return; }
+    g_trunc = 0;
     scan_leased();
     sd_io_end();
+    if(g_trunc) ui_toast("Not enough memory to list every file");
 }
 static const char *base_name(const char *p){ const char *s = strrchr(p, '/'); return (s && s[1]) ? s + 1 : p; }
 static void empty_label(const char *msg){
@@ -161,6 +164,7 @@ static void list_fill_cb(lv_timer_t *t){
     for(; g_fill_i < end; g_fill_i++) add_row(g_fill_i);
     if(g_fill_i >= g_nent){ fill_stop(); lv_obj_update_layout(g_list); curvelist_update(&g_cl); }
 }
+static int32_t g_list_sy;                       /* the list's scroll position while a file is open */
 static void list_rebuild(void){
     fill_stop();
     theme_title_text(g_title, strcmp(g_dir, RD_ROOT) == 0 ? "Reader" : base_name(g_dir));
@@ -182,7 +186,7 @@ static void list_rebuild(void){
     lv_obj_scroll_to_y(g_list, 0, LV_ANIM_OFF);
     if(g_nent >= VLIST_MIN){ vlist_begin(&g_vl, g_list, g_nent, RD_ROW_H, 4, 0, 272, add_row); curvelist_update(&g_cl); return; }
     g_fill_i = 0;
-    int first = g_nent < 20 ? g_nent : 20;
+    int first = g_nent < 20 || g_list_sy > 0 ? g_nent : 20;   /* returning to a scrolled list: every row at once */
     for(; g_fill_i < first; g_fill_i++) add_row(g_fill_i);
     lv_obj_update_layout(g_list); curvelist_update(&g_cl);
     if(g_fill_i < g_nent) g_fill = lv_timer_create(list_fill_cb, RD_TICK_MS, NULL);
@@ -198,283 +202,87 @@ static int list_ascend(void){
 }
 
 /* ---- the open document ----------------------------------------------------------------------------------------- */
-enum { RD_OK = 0, RD_ERR_SD, RD_ERR_OPEN, RD_ERR_CHANGED, RD_ERR_READ };
-static char     g_path[RD_MAXPATH];
-static int64_t  g_size, g_mt_s, g_mt_ns;
-static int      g_open, g_err;
-static rs_doc_t g_rs;
-static rs_page_t g_pages[2]; static int g_cur;          /* the shown page and the one being built */
-static lv_obj_t *g_col, *g_seg_obj[RS_SEG_CAP];         /* the page column and its segment widgets */
-static int      g_nseg_shown, g_land, g_land_dy, g_rendering;   /* g_land: 0 top, 1 bottom, 2 resume at g_land_dy */
-static int      g_prev_ready, g_prev_wanted; static rs_pos_t g_prev_pos;
-static char     g_txt[RS_SEG_TEXT_CAP];
-static rstore_t g_store;
-static lv_markdown_style_t g_style;
+static char    g_path[RD_MAXPATH];
+static rdoc_t *g_rd;
 
-/* one read: a lease, the file opened, checked unchanged, read and closed inside it */
-static int doc_read(void *ctx, off_t off, char *buf, size_t n){
-    (void)ctx;
-    if(!sd_io_begin()){ g_err = RD_ERR_SD; return -1; }
-    int fd = open(g_path, O_RDONLY | O_CLOEXEC);
-    if(fd < 0){ sd_io_end(); g_err = RD_ERR_OPEN; return -1; }
-    struct stat st;
-    if(fstat(fd, &st) != 0 || (int64_t)st.st_size != g_size || (int64_t)st.st_mtim.tv_sec != g_mt_s || (int64_t)st.st_mtim.tv_nsec != g_mt_ns){
-        close(fd); sd_io_end(); g_err = RD_ERR_CHANGED; return -1;
-    }
-    size_t got = 0;
-    while(got < n){
-        ssize_t r = pread(fd, buf + got, n - got, off + (off_t)got);
-        if(r < 0){ if(errno == EINTR) continue; break; }
-        if(r == 0) break;
-        got += (size_t)r;
-    }
-    close(fd);
-    sd_io_end();
-    if(got != n){ g_err = RD_ERR_READ; return -1; }
-    return (int)n;
-}
-static void doc_close(void);
+static void doc_close(int save);
 static void list_show(void);
-/* a failed read or build: the page on screen stays (it is in memory) */
-static void report(int r){
-    if(r == -2 || r == -3){ ui_toast("Not enough memory to show this page"); return; }
-    switch(g_err){
-    case RD_ERR_SD:      ui_toast("SD card is not ready"); break;
-    case RD_ERR_OPEN:    ui_toast("Can't open file"); break;
-    case RD_ERR_CHANGED: ui_toast("File changed - open it again"); doc_close(); list_show(); break;
+static void report(int err){
+    switch(err){
+    case RDOC_E_SD:      ui_toast("SD card is not ready"); break;
+    case RDOC_E_OPEN:    ui_toast("Can't open file"); break;
+    case RDOC_E_CHANGED: ui_toast("File changed - open it again"); break;
+    case RDOC_E_NOMEM:   ui_toast("Not enough memory to show this page"); break;
     default:             ui_toast("Couldn't read file"); break;
     }
 }
-static void style_init(void){
-    lv_markdown_style_init(&g_style);
-    g_style.body_font = ui_font_user(16);                      /* follows Settings > Display > Font Size */
-    g_style.body_color = TC(TEXT_PRIMARY);
-    static const int H[6] = { 28, 24, 22, 20, 18, 18 };
-    for(int i = 0; i < 6; i++){ g_style.heading_font[i] = ui_font_cjk(H[i]); g_style.heading_color[i] = TC(TEXT_PRIMARY); }
-    g_style.bold_font = g_style.italic_font = g_style.bold_italic_font = NULL;   /* letter spacing, underline */
-    g_style.code_font = NULL;                                  /* the body font */
-    g_style.code_color = TC(TEXT_SECONDARY);
-    g_style.code_bg_color = TC(SURFACE_STRONG);
-    g_style.code_block_bg_color = TC(SURFACE_STRONG);          /* not SURFACE / SURFACE_RAISED: disco.c glass_walk */
-    g_style.blockquote_border_color = TC(BORDER_STRONG);
-    g_style.hr_color = TC(BORDER);
-}
-/* the pill button (appshelf.c pill) */
-static void pill_label(lv_obj_t *p, const char *s, int x, int y, int w, const lv_font_t *f, lv_color_t c){
-    lv_obj_t *l = lv_label_create(p); lv_label_set_text(l, s);
-    lv_obj_set_style_text_font(l, f, 0); lv_obj_set_style_text_color(l, c, 0);
-    lv_obj_set_width(l, w); lv_label_set_long_mode(l, LV_LABEL_LONG_SCROLL_CIRCULAR); lv_obj_set_height(l, lv_font_get_line_height(f));
-    lv_obj_set_pos(l, x, y); lv_obj_remove_flag(l, LV_OBJ_FLAG_CLICKABLE);
-}
-static void pill(lv_obj_t *col, const char *s, const char *glyph, lv_event_cb_t cb, const char *action){
-    lv_obj_t *blk = lv_obj_create(col); lv_obj_remove_style_all(blk);
-    lv_obj_set_size(blk, lv_pct(100), 62); lv_obj_remove_flag(blk, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    const lv_font_t *f = TF(UI_18);
-    lv_point_t sz; lv_text_get_size(&sz, s, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    int gw = glyph ? 26 : 0, w = sz.x + gw + 40;
-    lv_obj_t *b = lv_obj_create(blk); lv_obj_remove_style_all(b);
-    lv_obj_set_size(b, w, 42); lv_obj_align(b, LV_ALIGN_TOP_MID, 0, 12);
-    lv_obj_set_style_radius(b, 21, 0);
-    lv_obj_set_style_bg_color(b, TC(SURFACE), 0); lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(b, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
-    lv_obj_set_style_border_width(b, 1, 0); lv_obj_set_style_border_color(b, TC(ACCENT_PRIMARY), 0); lv_obj_set_style_border_opa(b, LV_OPA_40, 0);
-    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE); lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(b, 8);
-    ui_on(b, cb, LV_EVENT_CLICKED, NULL, action, UI_CORE);
-    if(glyph) pill_label(b, glyph, 18, (42 - lv_font_get_line_height(TF(UI_16))) / 2, 22, TF(UI_16), TC(ACCENT_PRIMARY));
-    pill_label(b, s, 20 + gw, (42 - lv_font_get_line_height(f)) / 2, sz.x + 2, f, TC(ACCENT_PRIMARY));
-}
-/* the top visible segment: its offset in the file, cut state and how far it is scrolled */
-static int top_segment(int64_t *off, uint32_t *state, int32_t *dy){
-    const rs_page_t *pg = &g_pages[g_cur];
-    if(!g_col || g_nseg_shown <= 0) return 0;
-    lv_obj_update_layout(g_doc);
-    int32_t sy = lv_obj_get_scroll_y(g_doc), cy = lv_obj_get_y(g_col);
-    int i = 0;
-    for(int k = 0; k < g_nseg_shown; k++){ if(lv_obj_get_y(g_seg_obj[k]) + cy <= sy) i = k; else break; }
-    int32_t d = sy - (lv_obj_get_y(g_seg_obj[i]) + cy);
-    *off = (int64_t)(pg->start.off + pg->seg[i].off);
-    *state = rs_state_pack(i ? pg->seg[i].st : pg->start.st);
-    *dy = d > 0 ? d : 0;
-    return 1;
-}
 static void pct_update(void){
-    int64_t off; uint32_t st; int32_t dy;
-    if(!g_open || g_size <= 0 || !top_segment(&off, &st, &dy)) return;
-    char b[8]; snprintf(b, sizeof b, "%d%%", (int)(off * 100 / g_size));
+    int p = g_rd ? rdoc_percent(g_rd) : -1;
+    char b[8]; if(p >= 0) snprintf(b, sizeof b, "%d%%", p); else b[0] = 0;
     if(strcmp(lv_label_get_text(g_pct), b)) lv_label_set_text(g_pct, b);
 }
-static void doc_scroll_cb(lv_event_t *e){ (void)e; if(!g_rendering) pct_update(); }
+static void doc_event(void *ctx, rdoc_ev_t ev, int err){
+    (void)ctx;
+    if(ev == RDOC_EV_SHOWN){ pct_update(); return; }
+    report(err);
+    if(ev == RDOC_EV_FAILED){ doc_close(0); list_show(); }
+}
+static void turn(int dir){
+    if(!g_rd) return;
+    int r = rdoc_turn(g_rd, dir);
+    if(r == RDOC_FINDING) ui_toast("Finding the previous page");
+    else if(r < 0){ report(r); if(r == RDOC_E_CHANGED){ doc_close(0); list_show(); } }
+}
+/* a tap zone: a press that moved is a swipe (Back, Home, Quick Settings), not a page turn */
+static void zone_cb(lv_event_t *e){
+    if(ui_press_travel() >= ui_get_swipe_thresh()) return;
+    turn((int)(intptr_t)lv_event_get_user_data(e));
+}
 /* write where this file was left (on leaving the document or the screen, at power-off, when the screen goes off) */
 void reader_save_position(void){
-    rstore_ent_t e; memset(&e, 0, sizeof e);
-    if(!g_open || !top_segment(&e.off, &e.state, &e.dy)) return;
-    snprintf(e.path, sizeof e.path, "%s", g_path);
-    e.size = g_size; e.mtime_s = g_mt_s; e.mtime_ns = g_mt_ns;
-    rstore_load(&g_store, READER_STORE_FILE);
-    rstore_put(&g_store, &e);
-    if(rstore_save(&g_store, READER_STORE_FILE) != 0) ui_toast("Couldn't save reading position");
+    if(g_rd && rdoc_save(g_rd) != 0) ui_toast("Couldn't save reading position");
 }
-
-static void prev_cb(lv_event_t *e);
-static void next_cb(lv_event_t *e);
-static void page_teardown(rs_page_t *pg){
-    if(g_col){ lv_obj_delete(g_col); g_col = NULL; }        /* a column of at most RS_SEG_CAP segment widgets */
-    g_nseg_shown = 0; g_rendering = 0;
-    rs_page_free(pg);
-}
-static void render_done(void){
-    rs_page_t *pg = &g_pages[g_cur];
-    if(pg->eof){
-        lv_obj_t *blk = lv_obj_create(g_col); lv_obj_remove_style_all(blk);
-        lv_obj_set_size(blk, lv_pct(100), 62); lv_obj_remove_flag(blk, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *l = lv_label_create(blk); lv_label_set_text(l, "End of file");
-        lv_obj_set_style_text_font(l, TF(UI_16), 0); lv_obj_set_style_text_color(l, TC(TEXT_SECONDARY), 0);
-        lv_obj_align(l, LV_ALIGN_CENTER, 0, 0);
-    } else pill(g_col, "Next", LV_SYMBOL_RIGHT, next_cb, "reader.next");
-    rs_page_drop_buf(pg);
-    g_rendering = 0;
-    lv_obj_update_layout(g_doc);
-    if(g_land == 1) lv_obj_scroll_to_y(g_doc, lv_obj_get_scroll_y(g_doc) + lv_obj_get_scroll_bottom(g_doc), LV_ANIM_OFF);
-    else if(g_land == 2 && g_nseg_shown > 0) lv_obj_scroll_to_y(g_doc, lv_obj_get_y(g_col) + lv_obj_get_y(g_seg_obj[0]) + g_land_dy, LV_ANIM_OFF);
-    else lv_obj_scroll_to_y(g_doc, 0, LV_ANIM_OFF);
-    pct_update();
-}
-/* render segments until the tick's byte budget is used (at least one); 1 when the page is complete, -1 on failure */
-static int render_some(void){
-    rs_page_t *pg = &g_pages[g_cur];
-    uint32_t done = 0;
-    while(g_nseg_shown < pg->nseg && (done == 0 || done < RD_RENDER_TICK_BYTES)){
-        int i = g_nseg_shown;
-        int n = rs_segment_text(pg, i, g_txt, sizeof g_txt);
-        if(n < 0) return -1;
-        lv_obj_t *md = lv_markdown_create(g_col);
-        if(!md) return -1;
-        lv_markdown_set_style(md, &g_style);
-        lv_markdown_set_text(md, g_txt);
-        if(n > 0 && !lv_markdown_get_text(md)) return -1;      /* its copy of the text could not be allocated */
-        g_seg_obj[i] = md; g_nseg_shown++;
-        uint32_t b = i + 1 < pg->nseg ? pg->seg[i + 1].off : pg->n;
-        done += b - pg->seg[i].off + 1;
-    }
-    if(g_nseg_shown < pg->nseg) return 0;
-    render_done();
-    return 1;
-}
-static void tick_cb(lv_timer_t *t);
-static void tick_stop(void){ if(g_tick){ lv_timer_delete(g_tick); g_tick = NULL; } }
-static void timer_need(void){ if(!g_tick) g_tick = lv_timer_create(tick_cb, RD_TICK_MS, NULL); }
-static void prev_search(void){
-    g_prev_ready = 0;
-    rs_page_t *pg = &g_pages[g_cur];
-    if(g_rs.nhist || pg->start.off <= g_rs.base) return;
-    if(rs_prev_start(&g_rs, pg->start) == 0) timer_need();
-}
-static void page_render_start(void){
-    rs_page_t *pg = &g_pages[g_cur];
-    g_col = lv_obj_create(g_doc); lv_obj_remove_style_all(g_col);
-    lv_obj_set_width(g_col, lv_pct(100)); lv_obj_set_height(g_col, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(g_col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(g_col, g_style.paragraph_spacing, 0);   /* lv_markdown spaces blocks only within a widget */
-    lv_obj_remove_flag(g_col, LV_OBJ_FLAG_CLICKABLE);
-    if(pg->start.off > g_rs.base) pill(g_col, "Previous", LV_SYMBOL_LEFT, prev_cb, "reader.prev");
-    g_nseg_shown = 0; g_rendering = 1;
-    lv_label_set_text(g_pct, "");
-    int r = render_some();                                     /* the first part at once */
-    if(r < 0){ g_rendering = 0; report(-2); return; }
-    if(r == 0) timer_need();
-    prev_search();
-}
-/* show the page from start (forward), or exactly [start, end) when end is given; land: 0 top, 1 bottom, 2 resume */
-static int page_show(rs_pos_t start, const rs_pos_t *end, int land, int dy){
-    int nx = !g_cur;
-    rs_prev_cancel(&g_rs); g_prev_ready = 0; g_prev_wanted = 0;
-    g_err = RD_OK;
-    int r = end ? rs_page_range(&g_rs, start, *end, &g_pages[nx]) : rs_page_at(&g_rs, start, &g_pages[nx]);
-    if(r){ report(r); return r; }
-    page_teardown(&g_pages[g_cur]);                            /* the old page goes before the new one is built */
-    g_cur = nx; g_land = land; g_land_dy = dy;
-    page_render_start();
-    return 0;
-}
-static void prev_go(void){
-    rs_pos_t p;
-    rs_page_t *pg = &g_pages[g_cur];
-    if(rs_hist_pop(&g_rs, &p)){ if(page_show(p, NULL, 1, 0)) rs_hist_push(&g_rs, p); return; }
-    if(g_prev_ready){ rs_pos_t end = pg->start; page_show(g_prev_pos, &end, 1, 0); return; }
-    g_prev_wanted = 1;
-    if(!g_rs.job.active){ if(rs_prev_start(&g_rs, pg->start) != 0){ g_prev_wanted = 0; report(-2); return; } timer_need(); }
-    ui_toast("Finding the previous page");
-}
-static void prev_cb(lv_event_t *e){ (void)e; if(!g_rendering) prev_go(); }
-static void next_cb(lv_event_t *e){
-    (void)e;
-    if(g_rendering) return;
-    rs_page_t *pg = &g_pages[g_cur];
-    rs_pos_t here = pg->start, next = pg->end;
-    rs_hist_push(&g_rs, here);
-    if(page_show(next, NULL, 0, 0)){ rs_pos_t x; rs_hist_pop(&g_rs, &x); }
-}
-static void tick_cb(lv_timer_t *t){
-    (void)t;
-    if(!g_open){ tick_stop(); return; }
-    if(g_rendering){
-        int r = render_some();
-        if(r < 0){ report(-2); g_rendering = 0; }
-        return;
-    }
-    if(g_rs.job.active){
-        rs_pos_t res; g_err = RD_OK;
-        int r = rs_prev_step(&g_rs, RS_SCAN_SLICE, &res);
-        if(r == 0) return;
-        if(r < 0){ int w = g_prev_wanted; g_prev_wanted = 0; tick_stop(); if(w || g_err == RD_ERR_CHANGED) report(-1); return; }
-        g_prev_ready = 1; g_prev_pos = res;
-        if(g_prev_wanted){ g_prev_wanted = 0; rs_pos_t end = g_pages[g_cur].start; tick_stop(); page_show(g_prev_pos, &end, 1, 0); return; }
-    }
-    if(!g_rendering && !g_rs.job.active) tick_stop();
-}
-static void doc_close(void){
-    if(!g_open) return;
-    tick_stop();
-    rs_prev_cancel(&g_rs);
-    page_teardown(&g_pages[g_cur]);
-    rs_page_free(&g_pages[!g_cur]);
-    rs_doc_free(&g_rs);
-    g_open = 0;
+/* close the open file; save: say so when where it was left could not be written */
+static void doc_close(int save){
+    if(!g_rd) return;
+    int r = rdoc_close(g_rd);                                  /* a failed or replaced document is not saved */
+    g_rd = NULL;
+    if(r && save) ui_toast("Couldn't save reading position");
 }
 static void list_show(void){
     lv_obj_add_flag(g_doc, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(g_list, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(g_zone[0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(g_zone[1], LV_OBJ_FLAG_HIDDEN);
+    if(lv_obj_has_flag(g_list, LV_OBJ_FLAG_HIDDEN)){            /* back from a file: its rows again, where they were */
+        lv_obj_remove_flag(g_list, LV_OBJ_FLAG_HIDDEN);
+        list_rebuild();
+        if(g_list_sy > 0){ lv_obj_update_layout(g_list); lv_obj_scroll_to_y(g_list, g_list_sy, LV_ANIM_OFF); vlist_follow(&g_vl); curvelist_update(&g_cl); }
+        g_list_sy = 0;
+    }
     theme_title_text(g_title, strcmp(g_dir, RD_ROOT) == 0 ? "Reader" : base_name(g_dir));
+}
+/* the list's rows go while a file is open (a long name's scrolling label would keep animating behind the page) */
+static void list_drop(void){
+    g_list_sy = lv_obj_get_scroll_y(g_list);
+    fill_stop();
+    vlist_end(&g_vl);
+    lv_obj_clean(g_list);
+    lv_obj_add_flag(g_list, LV_OBJ_FLAG_HIDDEN);
 }
 static void doc_open(const char *name){
     char path[RD_MAXPATH];
     int n = snprintf(path, sizeof path, "%s/%s", g_dir, name);
     if(n <= 0 || n >= (int)sizeof path){ ui_toast("Path too long"); return; }
-    if(!sd_io_begin()){ ui_toast("SD card is not ready"); return; }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    struct stat st; int ok = fd >= 0 && fstat(fd, &st) == 0;
-    if(fd >= 0) close(fd);
-    sd_io_end();
-    if(!ok){ ui_toast("Can't open file"); return; }
     crashlog_where("reader open");
     snprintf(g_path, sizeof g_path, "%s", path);
-    g_size = (int64_t)st.st_size; g_mt_s = (int64_t)st.st_mtim.tv_sec; g_mt_ns = (int64_t)st.st_mtim.tv_nsec;
-    g_err = RD_OK;
-    if(rs_doc_init(&g_rs, (off_t)g_size, doc_read, NULL) != 0){ report(-1); return; }
-    g_open = 1;
-    rs_pos_t start = rs_doc_start(&g_rs); int land = 0, dy = 0;
-    rstore_load(&g_store, READER_STORE_FILE);
-    const rstore_ent_t *e = rstore_find(&g_store, g_path);
-    if(e){
-        if(rstore_match(e, g_size, g_mt_s, g_mt_ns) && e->off >= g_rs.base && e->off <= g_size){
-            start.off = (off_t)e->off; start.st = rs_state_unpack(e->state); land = 2; dy = e->dy;
-        } else ui_toast("File changed - starting from the beginning");
-    }
-    lv_obj_add_flag(g_list, LV_OBJ_FLAG_HIDDEN);
+    int err;
+    g_rd = rdoc_open(g_path, g_doc, doc_event, NULL, &err);
+    if(!g_rd){ report(err); return; }
+    if(err == RDOC_RESTARTED) ui_toast("File changed - starting from the beginning");
+    list_drop();
+    lv_label_set_text(g_pct, "");
     lv_obj_remove_flag(g_doc, LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(g_zone[0], LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(g_zone[1], LV_OBJ_FLAG_HIDDEN);
     theme_title_text(g_title, name);
-    if(page_show(start, NULL, land, dy)){ doc_close(); list_show(); }
 }
 static void row_cb(lv_event_t *e){
     int i = (int)(intptr_t)lv_event_get_user_data(e);
@@ -494,15 +302,26 @@ static void row_cb(lv_event_t *e){
 /* ---- the screen ---------------------------------------------------------------------------------------------------- */
 /* Back: a document closes to its folder (where it was left is saved), a folder goes up, the top leaves the screen */
 int reader_back_consumed(void){
-    if(g_open){ reader_save_position(); doc_close(); list_show(); return 1; }
+    if(g_rd){ doc_close(1); list_show(); return 1; }
     return list_ascend();
 }
-/* the screen is fully hidden (screenmgr.c): save where the file was left and free its page. The list stays, as
- * Files keeps its list: Back can return to this screen without it being opened again. */
+/* the screen is fully hidden (screenmgr.c): save where the file was left and free it. The list stays, as Files keeps
+ * its list: Back can return to this screen without it being opened again. */
 void reader_release(void){
-    if(g_open){ reader_save_position(); doc_close(); list_show(); }
+    if(g_rd){ doc_close(1); list_show(); }
 }
 static void back_cb(lv_event_t *e){ (void)e; screen_back(); }
+static lv_obj_t *zone(lv_obj_t *root, int x, int dir, const char *action){
+    lv_obj_t *z = lv_obj_create(root);
+    lv_obj_remove_style_all(z);
+    lv_obj_set_pos(z, x, RD_ZONE_Y); lv_obj_set_size(z, 180, 360 - RD_ZONE_Y);
+    lv_obj_remove_flag(z, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(z, LV_OBJ_FLAG_CLICKABLE);
+    ui_on(z, zone_cb, LV_EVENT_CLICKED, (void *)(intptr_t)dir, action, UI_CORE);
+    kit_bare(z);
+    lv_obj_add_flag(z, LV_OBJ_FLAG_HIDDEN);
+    return z;
+}
 void reader_create(lv_obj_t *root){
     g_root = root;
     lv_obj_set_style_bg_color(root, TC(CANVAS), 0);
@@ -528,22 +347,18 @@ void reader_create(lv_obj_t *root){
     lv_obj_set_style_text_align(g_pct, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(g_pct, 200); lv_obj_set_pos(g_pct, 80, th_braun2() ? 66 : 52);   /* as appshelf.c: under the lower Braun 2.0 header */
     lv_obj_add_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
-    g_doc = lv_obj_create(root);                               /* lyrics.c's scroll box */
+    g_doc = lv_obj_create(root);                               /* the page area; the document fills it */
     lv_obj_remove_style_all(g_doc);
-    lv_obj_set_pos(g_doc, 40, 76); lv_obj_set_size(g_doc, 280, 250);
-    lv_obj_set_style_pad_bottom(g_doc, 44, 0);
-    lv_obj_set_style_bg_opa(g_doc, LV_OPA_TRANSP, 0);
-    lv_obj_set_scroll_dir(g_doc, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(g_doc, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(g_doc, LV_OBJ_FLAG_SCROLL_MOMENTUM);
-    lv_obj_add_event_cb(g_doc, doc_scroll_cb, LV_EVENT_SCROLL, NULL);
+    lv_obj_set_pos(g_doc, RD_PAGE_X, RD_PAGE_Y); lv_obj_set_size(g_doc, RD_PAGE_W, RD_PAGE_H);
+    lv_obj_remove_flag(g_doc, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     kit_bare(g_doc);                                           /* the theme kit leaves the page alone */
     lv_obj_add_flag(g_doc, LV_OBJ_FLAG_HIDDEN);
-    style_init();
+    g_zone[0] = zone(root, 0, -1, "reader.prev");              /* not mirrored: left half Previous, right half Next */
+    g_zone[1] = zone(root, 180, 1, "reader.next");
     snprintf(g_dir, sizeof g_dir, "%s", RD_ROOT);
 }
 void reader_open(void){
-    if(g_open){ doc_close(); }
+    if(g_rd){ doc_close(1); list_show(); }
     snprintf(g_dir, sizeof g_dir, "%s", RD_ROOT);
     list_show();
     list_scan(); list_rebuild();
@@ -553,6 +368,7 @@ void reader_landing(void){
     applanding_show("Reader", "Books on your SD card.",
                     "Opens Markdown (.md) files. Your music keeps playing.", "Open", APP_BUILTIN_READER);
 }
-/* host renders: open a file of the current folder by name / press Next */
+/* host renders: open a file of the current folder by name; turn a page (the tap zones' action); a turn still pending */
 void reader_test_open(const char *name){ doc_open(name); }
-void reader_test_next(void){ next_cb(NULL); }
+int  reader_test_turn(int dir){ return g_rd ? rdoc_turn(g_rd, dir) : RDOC_E_READ; }
+int  reader_test_open_doc(void){ return g_rd != NULL; }

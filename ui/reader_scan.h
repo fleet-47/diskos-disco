@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Reader paging (no LVGL): a streaming scanner finds where a Markdown file may be cut into pages ("chunks") and
+/* Internal to the reader document (reader_doc.c); nothing else includes this header.
+ * Reader paging (no LVGL): a streaming scanner finds where a Markdown file may be cut into pages ("chunks") and
  * pages into separately rendered segments, so a book of any size is read a bounded page at a time.
  *
  * A clean cut is the start of a line with no indentation that is not a list item marker, directly after a blank
@@ -28,9 +29,6 @@
 #endif
 #ifndef RS_CHECKPOINTS
 #define RS_CHECKPOINTS 64           /* known clean cut offsets kept for Previous */
-#endif
-#ifndef RS_HISTORY
-#define RS_HISTORY 16               /* page starts remembered for Previous after Next */
 #endif
 #ifndef RS_SCAN_SLICE
 #define RS_SCAN_SLICE 32768         /* bytes scanned per step of the Previous search */
@@ -73,7 +71,9 @@ void rs_feed(rs_scan_t *s, const char *d, size_t n, rs_line_cb cb, void *ctx);
 void rs_finish(rs_scan_t *s, rs_line_cb cb, void *ctx);          /* end of file */
 int  rs_pending(const rs_scan_t *s, off_t *off, rs_state_t *st);  /* a line start not yet classified */
 
-typedef int (*rs_read_fn)(void *ctx, off_t off, char *buf, size_t n);   /* n bytes, or -1 */
+/* n bytes, or a negative code (kept in rs_doc_t.rerr; the call then fails with RS_E_READ) */
+typedef int (*rs_read_fn)(void *ctx, off_t off, char *buf, size_t n);
+enum { RS_E_READ = -1, RS_E_NOMEM = -2, RS_E_INTERNAL = -3, RS_E_NOROOM = -4 };
 
 typedef struct { uint32_t off; rs_state_t st; } rs_seg_t;
 typedef struct {
@@ -86,9 +86,8 @@ typedef struct {
 typedef struct { off_t off; int cls; rs_state_t st; } rs_entry_t;
 typedef struct {
     off_t size, base;               /* base: 0, or 3 after a UTF-8 byte order mark */
-    rs_read_fn read; void *rctx;
+    rs_read_fn read; void *rctx; int rerr;   /* rerr: the last failed read's negative code (0: a short read) */
     off_t cp[RS_CHECKPOINTS]; int ncp; off_t stride;
-    rs_pos_t hist[RS_HISTORY]; int nhist, hhead;
     rs_entry_t ent[RS_CHUNK_LINES]; int nent, overflow; off_t pfrom;   /* a page scan's line starts after pfrom */
     struct {
         int active;
@@ -100,21 +99,19 @@ typedef struct {
     } job;
 } rs_doc_t;
 
-int  rs_doc_init(rs_doc_t *d, off_t size, rs_read_fn read, void *ctx);   /* 0, or -1 (read failed) */
+int  rs_doc_init(rs_doc_t *d, off_t size, rs_read_fn read, void *ctx);   /* 0, or RS_E_READ */
 void rs_doc_free(rs_doc_t *d);
 rs_pos_t rs_doc_start(const rs_doc_t *d);
-/* the page from start, cut as late as the budget allows: 0, -1 read failed, -2 out of memory, -3 internal */
-int  rs_page_at(rs_doc_t *d, rs_pos_t start, rs_page_t *pg);
+/* the chunk from start, cut as late as the budget allows and after min_end (pass start.off for no limit):
+ * 0, or RS_E_READ, RS_E_NOMEM, RS_E_INTERNAL, RS_E_NOROOM (no cut after min_end within the budget) */
+int  rs_page_at(rs_doc_t *d, rs_pos_t start, off_t min_end, rs_page_t *pg);
 int  rs_page_range(rs_doc_t *d, rs_pos_t start, rs_pos_t end, rs_page_t *pg);   /* exactly [start, end) */
 void rs_page_drop_buf(rs_page_t *pg);
 void rs_page_free(rs_page_t *pg);
 int  rs_segment_text(const rs_page_t *pg, int i, char *out, size_t cap);   /* length, or -1 */
-void rs_hist_push(rs_doc_t *d, rs_pos_t p);
-int  rs_hist_pop(rs_doc_t *d, rs_pos_t *p);
-void rs_hist_clear(rs_doc_t *d);
-/* the page that ends at target, found by scanning from the nearest checkpoint in steps */
-int  rs_prev_start(rs_doc_t *d, rs_pos_t target);                    /* 0 started, 1 no page before, -2 no memory */
-int  rs_prev_step(rs_doc_t *d, size_t maxbytes, rs_pos_t *result);   /* 0 more, 1 done, -1 read failed */
+/* the chunk that ends at target, found by scanning from the nearest checkpoint in steps */
+int  rs_prev_start(rs_doc_t *d, rs_pos_t target);                    /* 0 started, 1 no chunk before, RS_E_NOMEM */
+int  rs_prev_step(rs_doc_t *d, size_t maxbytes, rs_pos_t *result);   /* 0 more, 1 done, RS_E_READ */
 void rs_prev_cancel(rs_doc_t *d);
 uint32_t rs_state_pack(rs_state_t st);
 rs_state_t rs_state_unpack(uint32_t v);

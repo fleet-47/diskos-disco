@@ -3968,6 +3968,7 @@ int ui_theme_reload(const char *screen) {
     }
     fflush(stderr);
     handoff_signal_reset();
+    reader_save_position();   /* where an open book was left: the process is replaced below */
     setenv("DISKOS_THEME_RELOAD", "1", 1);
     char *ua[3];
     ua[0] = "mq_ui";

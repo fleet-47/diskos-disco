@@ -406,6 +406,37 @@ static void nav_wait(int ms) {
         lv_timer_handler();
     }
 }
+/* Reader: open READER_FILE, then READER_TURNS: n next, p previous, e next to the last page, s next until the chunk
+ * changes; a count may follow a letter (n25). After every turn: wait for the page, print where it is, and check it
+ * against LVGL (reader_view_check: no line cut, page box inside the circle). */
+static void review_reader(void){
+    void reader_test_open(const char*); int reader_test_turn(int); int reader_view_where(long long*,int*); int reader_view_check(char*,size_t,int32_t*,int*);
+    char msg[320]; int32_t pitch; int lines, bad = 0, turns = 0;
+    long long ch; int top;
+    reader_test_open(getenv("READER_FILE"));
+    for(int k = 0; k < 2000 && reader_view_where(&ch, &top); k++) nav_wait(20);
+    nav_wait(100);
+    bad += reader_view_check(msg, sizeof msg, &pitch, &lines) != 0;
+    printf("READER open chunk=%lld top=%d pitch=%d lines=%d check=%s\n", ch, top, pitch, lines, msg);
+    const char *t = getenv("READER_TURNS");
+    for(; t && *t; ){
+        char op = *t++; int n = 1;
+        if(*t >= '0' && *t <= '9'){ n = atoi(t); while(*t >= '0' && *t <= '9') t++; }
+        if(op == 'e' || op == 's') n = 1000000;
+        long long ch0 = ch;
+        for(int i = 0; i < n; i++){
+            int r = reader_test_turn(op == 'p' ? -1 : 1);
+            for(int k = 0; k < 20000 && reader_view_where(&ch, &top); k++) nav_wait(20);
+            nav_wait(20); turns++;
+            bad += reader_view_check(msg, sizeof msg, &pitch, &lines) != 0;
+            printf("READER turn %d %c r=%d chunk=%lld top=%d lines=%d check=%s\n", turns, op, r, ch, top, lines, msg);
+            if(r == 3) break;                                             /* RDOC_AT_EDGE */
+            if(op == 's' && ch != ch0) break;
+        }
+    }
+    nav_wait(300);
+    printf("READER %s (%d pages checked badly)\n", bad ? "CHECK FAILED" : "CHECK OK", bad);
+}
 static void nav_touch(lv_point_t point, int ms) {
     nav_pointer.point = point;
     nav_pointer.state = LV_INDEV_STATE_PRESSED;
@@ -3590,7 +3621,7 @@ int main(int argc, char **argv) {
             screen_show(scr);
             settings_open_disco();
         }
-        else if(!strcmp(page,"reader")){reader_open();scr=SCR_READER;}   /* READER_FILE: a .md in /tmp/sdcard; READER_NEXT: then Next */
+        else if(!strcmp(page,"reader")){reader_open();scr=SCR_READER;}   /* READER_FILE: a .md in /tmp/sdcard; READER_TURNS: then turn pages */
         else if (!strncmp(page, "scr", 3)) {
             scr = atoi(page+3);
         }
@@ -3639,8 +3670,7 @@ int main(int argc, char **argv) {
                 nav_wait(500);
             }
         }
-        if(!strcmp(page,"reader")&&getenv("READER_FILE")){void reader_test_open(const char*);void reader_test_next(void);
-            reader_test_open(getenv("READER_FILE"));nav_wait(1500);if(getenv("READER_NEXT")){reader_test_next();nav_wait(1500);}}
+        if(!strcmp(page,"reader")&&getenv("READER_FILE"))review_reader();
         if (getenv("DK_SHEET")) {   /* Dunkel's sheets: 1 track menu, 2 + Add to playlist, 3 browse, 4 play mode */
             int k = atoi(getenv("DK_SHEET"));
             if (k == 1 || k == 2) dunkel_track_menu();

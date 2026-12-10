@@ -17,6 +17,7 @@ typedef struct {
     int64_t off;                       /* the start of the segment holding the page top (a valid chunk start) */
     uint32_t state;                    /* its cut state (rs_state_pack) */
     int32_t dy;                        /* the page top, in pixels below that segment's top */
+    int32_t permille;                  /* reading progress at that page, 0-1000 (1000: the last page); -1 not recorded */
     uint32_t seq;                      /* larger = read more recently */
 } rstore_ent_t;
 typedef struct { rstore_ent_t e[RSTORE_MAX]; int n; } rstore_t;

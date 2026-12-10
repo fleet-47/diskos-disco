@@ -310,6 +310,10 @@ static void open_cb(lv_event_t *e) {
         screen_show(SCR_ROULETTE);
         return;
     }   /* its own vinyl landing page */
+    if (!strcmp(a->exec, APP_BUILTIN_READER)) {
+        reader_landing();
+        return;
+    }   /* its tagline names the book read last */
     applanding_icon(a->icon);
     applanding_show(a->name, a->tagline, a->about, a->button, a->exec);
 }

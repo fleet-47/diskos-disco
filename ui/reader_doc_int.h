@@ -41,6 +41,9 @@ typedef struct { int (*read)(void *ctx, off_t off, char *buf, size_t n); void *c
 rdoc_t *rdoc_open_with(const rdoc_src_t *src, const rdoc_view_t *view, void *vctx, const char *store_file,
                        rdoc_cb cb, void *ctx, int *err);
 int  rdoc_step(rdoc_t *d);   /* one slice of pending work (a render budget, or one scan slice); 1 while more remains */
+/* rdoc_last_read and rdoc_progress on a given position file (no check that the file still exists) */
+int  rdoc_last_read_in(const char *store_file, char *path, size_t cap, int *permille);
+int  rdoc_progress_in(const char *store_file, const char *path);
 /* tests: the resident chunk's start, the shown page's top and height; 1 while a turn is pending */
 int  rdoc_where(const rdoc_t *d, off_t *chunk, int32_t *top, int32_t *h);
 #endif

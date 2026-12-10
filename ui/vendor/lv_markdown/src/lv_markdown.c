@@ -90,11 +90,13 @@ static void code_buf_append(md_render_ctx_t * ctx, const char * text, uint32_t l
  * Font selection priority:
  *   - BOLD+ITALIC: bold_italic_font > bold_font > italic_font > fallbacks
  *   - BOLD:        bold_font > letter_space fallback
- *   - ITALIC:      italic_font > underline fallback
+ *   - ITALIC:      italic_font > italic_color fallback
  *   - CODE:        code_font > body_font, plus code_color
  *
  * Fallback note: LVGL spangroups do not support per-span shadow styles,
  * so faux-bold uses increased letter_space (+1) instead of text shadow.
+ * diskOS patch 5: the italic fallback is a colour (style->italic_color), not an underline, and faux bold is +1 letter
+ * space, not +2; neither changes the font, so every line of a block keeps the block's line height.
  */
 static void apply_span_formatting(lv_span_t * span, md_render_ctx_t * ctx)
 {
@@ -124,18 +126,18 @@ static void apply_span_formatting(lv_span_t * span, md_render_ctx_t * ctx)
         /* Try bold font with italic fallback */
         if(s->bold_font != NULL) {
             lv_style_set_text_font(style, s->bold_font);
-            lv_style_set_text_decor(style, LV_TEXT_DECOR_UNDERLINE);
+            lv_style_set_text_color(style, s->italic_color);
             return;
         }
         /* Try italic font with bold fallback */
         if(s->italic_font != NULL) {
             lv_style_set_text_font(style, s->italic_font);
-            lv_style_set_text_letter_space(style, 2);
+            lv_style_set_text_letter_space(style, 1);
             return;
         }
         /* All NULL: combine both fallbacks */
-        lv_style_set_text_letter_space(style, 2);
-        lv_style_set_text_decor(style, LV_TEXT_DECOR_UNDERLINE);
+        lv_style_set_text_letter_space(style, 1);
+        lv_style_set_text_color(style, s->italic_color);
         return;
     }
 
@@ -144,8 +146,8 @@ static void apply_span_formatting(lv_span_t * span, md_render_ctx_t * ctx)
             lv_style_set_text_font(style, s->bold_font);
         }
         else {
-            /* Faux bold via letter spacing (+2px) */
-            lv_style_set_text_letter_space(style, 2);
+            /* Faux bold via letter spacing (+1px) */
+            lv_style_set_text_letter_space(style, 1);
         }
         return;
     }
@@ -155,8 +157,8 @@ static void apply_span_formatting(lv_span_t * span, md_render_ctx_t * ctx)
             lv_style_set_text_font(style, s->italic_font);
         }
         else {
-            /* Italic fallback via underline decoration */
-            lv_style_set_text_decor(style, LV_TEXT_DECOR_UNDERLINE);
+            /* Italic fallback: a softer colour */
+            lv_style_set_text_color(style, s->italic_color);
         }
         return;
     }

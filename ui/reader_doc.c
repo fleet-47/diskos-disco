@@ -21,9 +21,11 @@
  * background scan), and shown from its bottom. */
 #include "reader_doc_int.h"
 #include "reader_store.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifndef RD_TOPS
 #define RD_TOPS 128                 /* page tops known in the resident chunk */
@@ -283,16 +285,50 @@ int rdoc_turn(rdoc_t *d, int dir){
 }
 
 /* ---- position ----------------------------------------------------------------------------------------------------- */
-int rdoc_percent(const rdoc_t *d){
+int rdoc_permille(const rdoc_t *d){
     if(!d || !d->laid || !d->ntops || d->rs.size <= 0) return -1;
     int32_t T = d->tops[d->cur];
-    if(d->pg.eof && d->eff_end == d->lay.height && fit_down(d, T) >= d->lay.height) return 100;
+    if(d->pg.eof && d->eff_end == d->lay.height && fit_down(d, T) >= d->lay.height) return RDOC_FINISHED;
     int i = seg_of(d, T);
     uint32_t a = d->pg.seg[i].off, b = i + 1 < d->pg.nseg ? d->pg.seg[i + 1].off : d->pg.n;
     int32_t h = d->lay.seg_bot[i] - d->lay.seg_top[i], y = T - d->lay.seg_top[i];
     int64_t off = (int64_t)d->pg.start.off + a + (h > 0 && y > 0 ? (int64_t)(b - a) * (y < h ? y : h) / h : 0);
-    int p = (int)(off * 100 / d->rs.size);
-    return p > 100 ? 100 : p < 0 ? 0 : p;
+    int p = (int)(off * 1000 / d->rs.size);
+    return p > RDOC_FINISHED - 1 ? RDOC_FINISHED - 1 : p < 0 ? 0 : p;   /* 1000 only on the last page */
+}
+
+/* the position file as last read, read again when a save or anything else changed it (its inode, size or time) */
+static rstore_t g_cache; static char g_cache_file[RSTORE_PATH]; static int g_cache_ok; static struct stat g_cache_st;
+static const rstore_t *cache_load(const char *store){
+    struct stat st;
+    if(stat(store, &st) != 0){ g_cache_ok = 0; g_cache.n = 0; return errno == ENOENT ? &g_cache : NULL; }   /* none yet: empty */
+    if(!g_cache_ok || strcmp(g_cache_file, store) || st.st_ino != g_cache_st.st_ino || st.st_size != g_cache_st.st_size ||
+       st.st_mtime != g_cache_st.st_mtime){
+        snprintf(g_cache_file, sizeof g_cache_file, "%s", store);
+        g_cache_ok = rstore_load(&g_cache, store) == 0;
+        g_cache_st = st;
+    }
+    return g_cache_ok ? &g_cache : NULL;
+}
+static int ent_permille(const rstore_ent_t *e){
+    if(e->permille >= 0) return e->permille;
+    if(e->size <= 0) return 0;
+    int64_t p = e->off * 1000 / e->size;                             /* an entry saved without its progress */
+    return p > RDOC_FINISHED - 1 ? RDOC_FINISHED - 1 : (int)p;
+}
+int rdoc_progress_in(const char *store, const char *path){
+    const rstore_t *s = cache_load(store);
+    const rstore_ent_t *e = s ? rstore_find(s, path) : NULL;
+    return e ? ent_permille(e) : -1;
+}
+int rdoc_last_read_in(const char *store, char *path, size_t cap, int *permille){
+    const rstore_t *s = cache_load(store);
+    if(!s || !s->n) return 0;
+    const rstore_ent_t *best = &s->e[0];
+    for(int i = 1; i < s->n; i++) if(s->e[i].seq > best->seq) best = &s->e[i];
+    if(snprintf(path, cap, "%s", best->path) >= (int)cap) return 0;
+    if(permille) *permille = ent_permille(best);
+    return 1;
 }
 int rdoc_save(rdoc_t *d){
     if(!d || !d->has_store || d->dead || !d->laid || !d->ntops) return 0;
@@ -301,13 +337,17 @@ int rdoc_save(rdoc_t *d){
     int64_t off = (int64_t)(d->pg.start.off + d->pg.seg[i].off);
     uint32_t st = rs_state_pack(d->pg.seg[i].st);
     int32_t dy = T - d->lay.seg_top[i];
-    if(d->saved && off == d->s_off && st == d->s_st && dy == d->s_dy) return 0;
+    if(d->saved && off == d->s_off && st == d->s_st && dy == d->s_dy){   /* unchanged: written only to become the last read */
+        char last[RSTORE_PATH];
+        if(rdoc_last_read_in(d->store, last, sizeof last, NULL) && !strcmp(last, d->key)) return 0;
+    }
     if(rstore_load(&d->sb, d->store) != 0) return RDOC_E_READ;   /* unreadable: never overwrite the other files' positions */
     rstore_ent_t e; memset(&e, 0, sizeof e);
     snprintf(e.path, sizeof e.path, "%s", d->key);
     e.size = d->src.size; e.mtime_s = d->src.mtime_s; e.mtime_ns = d->src.mtime_ns;
-    e.off = off; e.state = st; e.dy = dy;
+    e.off = off; e.state = st; e.dy = dy; e.permille = rdoc_permille(d);
     rstore_put(&d->sb, &e);
+    g_cache_ok = 0;                                          /* the cached copy is out of date from here */
     if(rstore_save(&d->sb, d->store) != 0) return RDOC_E_READ;
     d->saved = 1; d->s_off = off; d->s_st = st; d->s_dy = dy;
     return 0;

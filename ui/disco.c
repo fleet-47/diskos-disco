@@ -839,6 +839,11 @@ static void go_section(int idx, int dir) {
             onboarding_discovered(HINT_NAV);
             return;
         }
+        if (!strcmp(app->exec, APP_BUILTIN_READER)) {
+            reader_landing();
+            if (screen_current() == SCR_APPLAND) onboarding_discovered(HINT_NAV);
+            return;
+        }   /* its tagline names the book read last */
         applanding_icon(app->icon);
         applanding_show(app->name, app->tagline, app->about, app->button, app->exec);
         if (screen_current() == SCR_APPLAND) onboarding_discovered(HINT_NAV);

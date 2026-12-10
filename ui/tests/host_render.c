@@ -406,35 +406,43 @@ static void nav_wait(int ms) {
         lv_timer_handler();
     }
 }
-/* Reader: open READER_FILE, then READER_TURNS: n next, p previous, e next to the last page, s next until the chunk
- * changes; a count may follow a letter (n25). After every turn: wait for the page, print where it is, and check it
- * against LVGL (reader_view_check: no line cut, page box inside the circle). */
+/* Reader: open READER_FILE (if given), then READER_TURNS: n next, p previous, e next to the last page, s next until the
+ * chunk changes (a count may follow n or p: n25); b Back (the edge swipe's path); o open READER_FILE2 from the current
+ * folder; L the landing page; O the landing page's Open. READER_HINT: first-use hints reset and on, so the tap-zone
+ * hint can show. After every page turn: wait for the page, print where it is, and check it against LVGL
+ * (reader_view_check: no line cut, the page box and the progress label inside the circle). */
 static void review_reader(void){
-    void reader_test_open(const char*); int reader_test_turn(int); int reader_view_where(long long*,int*); int reader_view_check(char*,size_t,int32_t*,int*);
+    void reader_test_open(const char*); int reader_test_turn(int); int reader_view_where(long long*,int*);
+    int reader_view_check(char*,size_t,int32_t*,int*,lv_obj_t*); lv_obj_t *reader_test_progress_label(void); int reader_test_open_doc(void);
     char msg[320]; int32_t pitch; int lines, bad = 0, turns = 0;
-    long long ch; int top;
-    reader_test_open(getenv("READER_FILE"));
-    for(int k = 0; k < 2000 && reader_view_where(&ch, &top); k++) nav_wait(20);
-    nav_wait(100);
-    bad += reader_view_check(msg, sizeof msg, &pitch, &lines) != 0;
-    printf("READER open chunk=%lld top=%d pitch=%d lines=%d check=%s\n", ch, top, pitch, lines, msg);
+    long long ch = -1; int top = -1;
+    if(getenv("READER_HINT")){ assert(onboarding_reset()==0); onboarding_start(); }
+#define RV_SETTLE() do{ for(int k_ = 0; k_ < 20000 && reader_view_where(&ch, &top); k_++) nav_wait(20); nav_wait(20); }while(0)
+#define RV_CHECK(what) do{ if(reader_test_open_doc()){ bad += reader_view_check(msg, sizeof msg, &pitch, &lines, reader_test_progress_label()) != 0; \
+        printf("READER %s chunk=%lld top=%d pitch=%d lines=%d label=%s check=%s\n", what, ch, top, pitch, lines, lv_label_get_text(reader_test_progress_label()), msg); } }while(0)
+    if(getenv("READER_FILE")){ reader_test_open(getenv("READER_FILE")); RV_SETTLE(); nav_wait(100); RV_CHECK("open"); }
     const char *t = getenv("READER_TURNS");
     for(; t && *t; ){
         char op = *t++; int n = 1;
         if(*t >= '0' && *t <= '9'){ n = atoi(t); while(*t >= '0' && *t <= '9') t++; }
+        if(op == 'b'){ screen_back(); nav_wait(400); printf("READER back\n"); continue; }
+        if(op == 'o'){ reader_test_open(getenv("READER_FILE2")); RV_SETTLE(); nav_wait(100); RV_CHECK("open2"); continue; }
+        if(op == 'L'){ reader_landing(); nav_wait(400); printf("READER landing\n"); continue; }
+        if(op == 'O'){ reader_open(); RV_SETTLE(); nav_wait(100); RV_CHECK("landing-open"); continue; }
         if(op == 'e' || op == 's') n = 1000000;
         long long ch0 = ch;
         for(int i = 0; i < n; i++){
             int r = reader_test_turn(op == 'p' ? -1 : 1);
-            for(int k = 0; k < 20000 && reader_view_where(&ch, &top); k++) nav_wait(20);
-            nav_wait(20); turns++;
-            bad += reader_view_check(msg, sizeof msg, &pitch, &lines) != 0;
-            printf("READER turn %d %c r=%d chunk=%lld top=%d lines=%d check=%s\n", turns, op, r, ch, top, lines, msg);
+            RV_SETTLE(); turns++;
+            char w[32]; snprintf(w, sizeof w, "turn %d %c r=%d", turns, op, r);
+            RV_CHECK(w);
             if(r == 3) break;                                             /* RDOC_AT_EDGE */
             if(op == 's' && ch != ch0) break;
         }
     }
-    nav_wait(300);
+#undef RV_SETTLE
+#undef RV_CHECK
+    nav_wait(getenv("READER_HINT") ? 1200 : 300);
     printf("READER %s (%d pages checked badly)\n", bad ? "CHECK FAILED" : "CHECK OK", bad);
 }
 static void nav_touch(lv_point_t point, int ms) {
@@ -3670,7 +3678,7 @@ int main(int argc, char **argv) {
                 nav_wait(500);
             }
         }
-        if(!strcmp(page,"reader")&&getenv("READER_FILE"))review_reader();
+        if (!strcmp(page, "reader") && (getenv("READER_FILE") || getenv("READER_TURNS"))) review_reader();
         if (getenv("DK_SHEET")) {   /* Dunkel's sheets: 1 track menu, 2 + Add to playlist, 3 browse, 4 play mode */
             int k = atoi(getenv("DK_SHEET"));
             if (k == 1 || k == 2) dunkel_track_menu();

@@ -13,7 +13,10 @@
  *   Previous from it continues without a gap; 5 the position file: bounded, damaged lines skipped, an unreadable file
  *   never overwritten, an unchanged page not rewritten, a replaced file starts from the beginning; 6 nothing is read
  *   while a page is just shown, and Next cancels a pending search; 7 the last-read book and each book's progress, read
- *   without opening it (unread, started, finished), and a saved page kept when the page height changes.
+ *   without opening it (unread, started, finished), a saved page kept when the page height changes, and a save during a
+ *   chunk load keeping the page that was on screen; 8 hostile files: a long spaceless line of multi-byte characters
+ *   (every cut on a character boundary), NUL bytes (none reaches the renderer), thousands of tiny lines (no chunk over
+ *   the line cap, searched chunks included).
  * Built twice: with the shipping budgets, and with small ones (READER_SMALL) so seams, forced cuts, ring overflow and
  * searches happen all the time. */
 #include "../reader_doc_int.h"
@@ -63,15 +66,22 @@ static struct {
     int steps; int32_t T, h; int shown;
     struct rec { off_t src; uint32_t len; char *txt; size_t n; } *rec; int nrec, crec;   /* segment texts given */
     int record;
+    int chunk_lines, max_lines, nul_seen, bad_bound;   /* lines given since the last clear, the most in one chunk; a NUL
+                                                        * in a text given; a segment not on UTF-8 character boundaries */
 } V;
 static void fv_row(off_t a, off_t b, int32_t h){
     if(V.n == V.cap){ V.cap = V.cap ? V.cap * 2 : 256; V.rr = realloc(V.rr, sizeof *V.rr * V.cap); V.fr = realloc(V.fr, sizeof *V.fr * V.cap); assert(V.rr && V.fr); }
     V.rr[V.n].top = V.y; V.rr[V.n].bot = V.y + h; V.fr[V.n].a = a; V.fr[V.n].b = b; V.n++;
     V.y += h + FV_GAP;
 }
-static void fv_clear(void *v){ (void)v; V.n = 0; V.y = 0; V.nseg = 0; }
+static int is_cont(off_t q){ return q < (off_t)M.n && ((unsigned char)M.p[q] & 0xC0) == 0x80; }
+static void fv_clear(void *v){ (void)v; V.n = 0; V.y = 0; V.nseg = 0; V.chunk_lines = 0; }
 static int fv_append(void *v, const char *md, size_t n, off_t src, uint32_t len){
     (void)v;
+    if(memchr(md, 0, n)) V.nul_seen++;
+    if(is_cont(src) || is_cont(src + (off_t)len)) V.bad_bound++;
+    for(off_t q = src; q < src + (off_t)len; q++) if(M.p[q] == '\n') V.chunk_lines++;
+    if(V.chunk_lines + 1 > V.max_lines) V.max_lines = V.chunk_lines + 1;
     if(V.record){
         int k = 0; while(k < V.nrec && V.rec[k].src != src) k++;
         if(k == V.nrec){ if(V.nrec == V.crec){ V.crec = V.crec ? V.crec * 2 : 256; V.rec = realloc(V.rec, sizeof *V.rec * V.crec); assert(V.rec); } V.rec[V.nrec++].txt = NULL; }
@@ -212,7 +222,7 @@ static void rec_clear(void){ for(int k = 0; k < V.nrec; k++) free(V.rec[k].txt);
 static int short_pages, seams_fwd;
 static int run_doc(const char *label, int md, int verbose, int *md_eq, int *md_allowed, int *npages){
     int err; int before = fails;
-    cut_rows = 0; short_pages = 0; seams_fwd = 0; nR = 0; rec_clear(); V.record = md;
+    cut_rows = 0; short_pages = 0; seams_fwd = 0; nR = 0; rec_clear(); V.record = 1; (void)md;
     rdoc_t *d = open_mem(label, 1, NULL, &err);
     if(!d){ printf("FAIL %s: open (%d)\n", label, err); fails++; return 0; }
     int pages = 1, r;
@@ -244,7 +254,8 @@ static int run_doc(const char *label, int md, int verbose, int *md_eq, int *md_a
     }
     if(!covers(base_of(), (off_t)M.n, "forward")){ printf("FAIL %s: forward rows\n", label); fails++; }
     if(cut_rows){ printf("FAIL %s: %d rows cut at a page edge\n", label, cut_rows); fails++; }
-    /* back from the last page to the first */
+    /* back from the last page to the first (the segment records stay those of the forward pass) */
+    V.record = 0;
     nR = 0; take_rows(d, 0);
     int back = 1, finds = 0;
     for(;;){
@@ -263,6 +274,52 @@ static int run_doc(const char *label, int md, int verbose, int *md_eq, int *md_a
     rdoc_close(d);
     if(npages) *npages = pages;
     return fails == before;
+}
+
+/* the recorded segments tile [base, size): each starts where the one before ended */
+static int tiles(void){
+    off_t p = base_of();
+    while(p < (off_t)M.n){
+        int k = 0; while(k < V.nrec && V.rec[k].src != p) k++;
+        if(k == V.nrec || !V.rec[k].len) return 0;
+        p += V.rec[k].len;
+    }
+    return p == (off_t)M.n;
+}
+static void set_text(const char *t, size_t n){ free(M.p); M.p = malloc(n + 1); assert(M.p); memcpy(M.p, t, n); M.p[n] = 0; M.n = n; M.reads = 0; }
+
+/* ---- 8: hostile files: a long line of multi-byte characters with no spaces; NUL bytes; thousands of tiny lines ---- */
+static void hostile_tests(void){
+    int eq = 0, allowed = 0;
+    /* one line of 2-, 3- and 4-byte characters, no spaces, longer than two chunks */
+    static const char *chars[] = { "\xC3\xA9", "\xE4\xB8\xAD", "\xF0\x9F\x98\x80" };
+    size_t cap = 3 * RS_CHUNK_BYTES + 77, n = 0; char *t = malloc(cap + 8); assert(t);
+    for(int i = 0; n < cap; i++){                                 /* 3-byte characters first: the first chunk's buffer */
+        const char *c = n < RS_CHUNK_BYTES + 64 ? chars[1] : chars[(i / 7) % 3];   /* ends inside one (16384 % 3 = 1) */
+        size_t k = strlen(c); memcpy(t + n, c, k); n += k;
+    }
+    t[n++] = '\n'; set_text(t, n); free(t);
+    V.bad_bound = 0;
+    int ok = run_doc("long multi-byte line", 0, 0, &eq, &allowed, NULL);
+    CHECK("a long line of multi-byte characters: pages forward and back, every row once", ok);
+    int tl = tiles();
+    if(V.bad_bound || !tl) printf("  multi-byte line: %d segments off a character boundary; forward segments %s the file\n", V.bad_bound, tl ? "tile" : "do not tile");
+    CHECK("... every chunk and segment starts and ends on a character boundary (both ways), and the forward ones tile the file", V.bad_bound == 0 && tl);
+    /* NUL bytes inside paragraphs */
+    static const char nul[] = "First line\0 after a NUL\n\nSecond \0\0 paragraph\n\n# Head\0ing\n";
+    set_text(nul, sizeof nul - 1);
+    V.nul_seen = 0;
+    ok = run_doc("NUL bytes", 0, 0, &eq, &allowed, NULL);
+    CHECK("NUL bytes: no text handed to the view holds one (each is a space), and every row is shown", ok && V.nul_seen == 0);
+    /* many one- and two-byte lines, no blank lines: no clean cut anywhere */
+    size_t m = 0, mcap = 6 * RS_CHUNK_BYTES; char *u = malloc(mcap + 4); assert(u);
+    for(int i = 0; m < mcap; i++){ if(i % 2){ u[m++] = 'b'; u[m++] = 'b'; } else u[m++] = 'a'; u[m++] = '\n'; }
+    set_text(u, m); free(u);
+    V.max_lines = 0;
+    ok = run_doc("tiny lines", 0, 1, &eq, &allowed, NULL);
+    CHECK("thousands of tiny lines: pages forward and back (searches included), every row once, Next/Previous exact", ok);
+    CHECK("... no chunk, searched ones included, holds more lines than the cap", V.max_lines > 1 && V.max_lines <= RS_CHUNK_LINES);
+    printf("  tiny lines: at most %d lines in a chunk (cap %d)\n", V.max_lines, RS_CHUNK_LINES);
 }
 
 /* ---- 4: resume ---- */
@@ -320,12 +377,14 @@ static void store_tests(const char *dir){
     FILE *f = fopen(store, "w"); assert(f);
     fputs("#diskos-reader-v1\nZZ\t1\t2\t3\t0\t0\t0\t1\n", f);
     for(int i = 0; i < 5000; i++) fputc('A', f);
-    fputs("\n2F612E6D64\t10\t2\t3\t4\t5\t6\t7\n2F622E6D64\t10\t2\t3\t4\t5\t6", f); fclose(f);
+    fputs("\n2F632E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t9\n", f);                  /* /c.md: ten fields */
+    fputs("2F612E6D64\t10\t2\t3\t4\t5\t6\t7\n2F622E6D64\t10\t2\t3\t4\t5\t6", f); fclose(f);
     d = open_mem("/y.md", 1, store, &err); rdoc_turn(d, 1); pump(d);
     CHECK("damaged position file: opens from the start", d && err == RDOC_OK);
     assert(rdoc_close(d) == 0);
     f = fopen(store, "r"); char buf[8192]; size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
-    CHECK("damaged position file: good lines kept, bad dropped", strstr(buf, "2F612E6D64\t10") && !strstr(buf, "ZZ\t") && lines_in(store) == 3);
+    CHECK("damaged position file: good lines kept, bad dropped (a line of ten fields too)", strstr(buf, "2F612E6D64\t10") && !strstr(buf, "ZZ\t") &&
+          !strstr(buf, "2F632E6D64") && lines_in(store) == 3);
     /* an unreadable file is never overwritten */
     if(geteuid() != 0){
         chmod(store, 0);
@@ -377,6 +436,27 @@ static void shelf_tests(const char *store, int pages){
     }
     FV.room = FV_ROOM;
     CHECK("resume after the page height changes: same first line, Previous continues", tested > 0);
+    /* a save while the next chunk loads (Back, release, screen off, power key) keeps the page that was on screen */
+    unlink(store);
+    d = open_mem("/l.md", 1, store, &err);
+    int found = 0; page_t before; memset(&before, 0, sizeof before);
+    for(int i = 0; i < pages && !found; i++){
+        before = page_now(d);
+        int r = rdoc_turn(d, 1);
+        if(r == RDOC_AT_EDGE) break;
+        if(r == RDOC_PENDING && V.steps) found = 1; else pump(d);
+    }
+    int saved_ok = 0;
+    if(found){
+        assert(rdoc_save(d) == 0);
+        rdoc_close(d);
+        d = open_mem("/l.md", 1, store, &err);
+        page_t got = page_now(d);
+        saved_ok = got.first == before.first;
+        if(!saved_ok) printf("  save during a load: reopened at %lld, the page on screen started at %lld\n", (long long)got.first, (long long)before.first);
+    }
+    rdoc_close(d);
+    CHECK("a save while the next chunk loads stores the page that was on screen", found && saved_ok);
     unlink(store);
 }
 
@@ -450,6 +530,7 @@ int main(void){
     idle_tests(store, pages);
     shelf_tests(store, pages);
     store_tests(dir);
+    hostile_tests();
     free(M.p);
     printf("%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails ? 1 : 0;

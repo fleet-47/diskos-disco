@@ -227,10 +227,24 @@ static rs_state_t line_state_at(const rs_doc_t *d, const rs_page_t *pg, uint32_t
     st.flags = 0;
     return st;
 }
-/* a cut inside a line in (a, a + max]: after its last space, else on its last UTF-8 character start */
-static uint32_t midline_cut(const rs_page_t *pg, uint32_t a, uint32_t lim){
+/* the length of the UTF-8 sequence a lead byte starts (1 for anything that is not a multi-byte lead) */
+static uint32_t utf8_len(unsigned char c){ return c >= 0xF0 && c < 0xF8 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1; }
+/* q is between two UTF-8 characters: the byte at q starts one, or q is the end of the buffer and either the end of the
+ * file (eof) or the end of a complete character (the last lead byte's sequence ends exactly at q) */
+static int char_boundary(const rs_page_t *pg, uint32_t q, int eof){
+    if(q < pg->n) return ((unsigned char)pg->buf[q] & 0xC0) != 0x80;
+    if(eof) return 1;
+    uint32_t l = q;
+    while(l > 0 && ((unsigned char)pg->buf[l - 1] & 0xC0) == 0x80 && q - l < 3) l--;
+    if(l == 0) return 1;
+    l--;                                                             /* the last byte that is not a continuation */
+    return l + utf8_len((unsigned char)pg->buf[l]) <= q;
+}
+/* a cut inside a line in (a, lim]: after its last space, else on its last UTF-8 character start (eof: the buffer ends
+ * at the end of the file) */
+static uint32_t midline_cut(const rs_page_t *pg, uint32_t a, uint32_t lim, int eof){
     for(uint32_t q = lim; q > a; q--) if(pg->buf[q - 1] == ' ') return q;
-    for(uint32_t q = lim; q > a; q--) if(q == pg->n || ((unsigned char)pg->buf[q] & 0xC0) != 0x80) return q;
+    for(uint32_t q = lim; q > a; q--) if(char_boundary(pg, q, eof)) return q;
     return lim;
 }
 static int seg_push(rs_page_t *pg, uint32_t off, rs_state_t st){
@@ -250,7 +264,7 @@ static int seg_add(const rs_doc_t *d, rs_page_t *pg, uint32_t a, uint32_t b, rs_
             if(best < 0 || d->ent[i].cls >= d->ent[best].cls) best = i;   /* the last of the best class */
         }
         if(best >= 0){ q = (uint32_t)(d->ent[best].off - pg->start.off); st = forced(d->ent[best].st, 0); }
-        else { q = midline_cut(pg, a, lim); st = forced(line_state_at(d, pg, q), 1); }
+        else { q = midline_cut(pg, a, lim, 1); st = forced(line_state_at(d, pg, q), 1); }   /* lim < b <= n */
         if(q <= a || q >= b) return -1;
         if(seg_push(pg, q, st)) return -1;
         a = q;
@@ -303,7 +317,7 @@ int rs_page_at(rs_doc_t *d, rs_pos_t start, off_t min_end, rs_page_t *pg){
             cut = (uint32_t)(d->ent[best].off - start.off);
             st = d->ent[best].cls == RS_C_CLEAN ? clean_state() : forced(d->ent[best].st, 0);
         } else if(!d->overflow){                                       /* one line reaches past min_end and the budget */
-            cut = midline_cut(pg, (uint32_t)(min_end - start.off), n);
+            cut = midline_cut(pg, (uint32_t)(min_end - start.off), n, start.off + (off_t)n == d->size);
             st = forced(line_state_at(d, pg, cut), 1);
         } else { rs_page_free(pg); return RS_E_NOROOM; }               /* the line cap ends before min_end is passed */
         if(cut == 0 || cut > n || start.off + (off_t)cut <= min_end){ rs_page_free(pg); return RS_E_INTERNAL; }
@@ -315,6 +329,7 @@ int rs_page_at(rs_doc_t *d, rs_pos_t start, off_t min_end, rs_page_t *pg){
 int rs_page_range(rs_doc_t *d, rs_pos_t start, rs_pos_t end, rs_page_t *pg){
     if(start.off < d->base || end.off <= start.off || end.off > d->size || end.off - start.off > RS_CHUNK_BYTES) return RS_E_INTERNAL;
     int r = page_load(d, start, (uint32_t)(end.off - start.off), pg); if(r) return r;
+    if(d->overflow){ rs_page_free(pg); return RS_E_INTERNAL; }        /* never more lines than a chunk may hold */
     pg->end = end; pg->eof = end.off == d->size;
     if(pg->eof) pg->end.st = clean_state();
     if(segments(d, pg)){ rs_page_free(pg); return RS_E_INTERNAL; }
@@ -374,11 +389,15 @@ int rs_prev_start(rs_doc_t *d, rs_pos_t target){
     d->job.active = 1;
     return 0;
 }
-/* the earliest candidate in the window: a clean cut, else a list marker line, else a line start, else inside the line */
+/* the earliest candidate in the window: a clean cut, else a list marker line, else a line start, else inside the line.
+ * A chunk from rs_page_at has at most RS_CHUNK_LINES - 2 line starts inside it (page_line records RS_CHUNK_LINES - 1
+ * and the cut is one of them), so a candidate is taken only from the line starts that leave no more than that many
+ * between it and the target: in a window of many short lines the chunk starts later instead. */
 static void job_result(rs_doc_t *d, rs_pos_t *res){
     off_t win = d->job.win, T = d->job.target.off;
+    int kmin = d->job.rn - (RS_CHUNK_LINES - 1); if(kmin < 0) kmin = 0;
     for(int cls = RS_C_CLEAN; cls >= RS_C_LINE; cls--)
-        for(int k = 0; k < d->job.rn; k++){
+        for(int k = kmin; k < d->job.rn; k++){
             rs_entry_t *e = &d->job.ring[(d->job.rhead + k) % RS_CHUNK_LINES];
             if(e->off < win || e->off >= T || e->cls < cls) continue;
             res->off = e->off; res->st = e->cls == RS_C_CLEAN ? clean_state() : forced(e->st, 0);

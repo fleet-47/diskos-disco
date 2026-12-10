@@ -40,6 +40,7 @@
 
 enum { LAND_TOP, LAND_ENTRY, LAND_AT, LAND_BOTTOM };
 enum { ST_IDLE, ST_LOAD, ST_FIND };
+typedef struct { int valid; int64_t off; uint32_t st; int32_t dy; int pm; } rpos_t;   /* a page, as the store keeps it */
 typedef struct {
     rs_pos_t start, end; int32_t entry, top; int full;   /* the chunk and page to go back to */
     off_t to_off; int32_t to_entry;                       /* the chunk and entry it led to */
@@ -56,6 +57,7 @@ struct rdoc {
     int state, seg_i, land, land_full, seam_pending; int32_t land_y, land_entry;
     seam_t ring[RD_SEAMS]; int nring;
     int saved; int64_t s_off; uint32_t s_st; int32_t s_dy;
+    rpos_t pend;                            /* while a chunk loads: the page that was on screen before it */
     int dead;
     rstore_t sb;
     char txt[RS_SEG_TEXT_CAP];
@@ -127,8 +129,22 @@ static void prepend_top(rdoc_t *d, int32_t t){
     d->tops[0] = t; d->ntops++; d->cur = 0;
 }
 
+/* the shown page as the store keeps it: 0 when no page is laid out */
+static int shown_pos(const rdoc_t *d, rpos_t *p){
+    if(!d->laid || !d->ntops) return 0;
+    int32_t T = d->tops[d->cur];
+    int i = seg_of(d, T);
+    p->off = (int64_t)(d->pg.start.off + d->pg.seg[i].off);
+    p->st = rs_state_pack(d->pg.seg[i].st);
+    p->dy = T - d->lay.seg_top[i];
+    p->pm = rdoc_permille(d);
+    p->valid = 1;
+    return 1;
+}
+
 /* ---- loading a chunk ------------------------------------------------------------------------------------------------ */
 static void begin_load(rdoc_t *d, int land, int32_t y, int32_t entry, int full){
+    if(d->laid) shown_pos(d, &d->pend);                      /* a save before the new chunk is laid out keeps this page */
     d->v->clear(d->vc);
     d->laid = 0; d->ntops = 0; d->cur = 0;
     rs_page_free(&d->pg);
@@ -159,7 +175,7 @@ static void land(rdoc_t *d){
     if(d->land == LAND_BOTTOM){ T = fit_up(d, L->height, 0); if(T < 0) T = 0; }
     if(d->seam_pending){ d->ring[d->nring - 1].to_entry = d->entry; d->seam_pending = 0; }
     d->tops[0] = T; d->ntops = 1; d->cur = 0;
-    d->laid = 1;
+    d->laid = 1; d->pend.valid = 0;
     show_page(d);
 }
 static int step_load(rdoc_t *d){
@@ -169,6 +185,7 @@ static int step_load(rdoc_t *d){
         int i = d->seg_i;
         int n = rs_segment_text(pg, i, d->txt, sizeof d->txt);
         if(n < 0){ fail(d, RDOC_E_READ); return 0; }
+        for(int k = 0; k < n; k++) if(!d->txt[k]) d->txt[k] = ' ';   /* a NUL would end the renderer's copy of the text */
         uint32_t a = pg->seg[i].off, b = i + 1 < pg->nseg ? pg->seg[i + 1].off : pg->n;
         int r = d->v->append(d->vc, d->txt, (size_t)n, pg->start.off + (off_t)a, b - a);
         if(r){ fail(d, r); return 0; }
@@ -331,12 +348,10 @@ int rdoc_last_read_in(const char *store, char *path, size_t cap, int *permille){
     return 1;
 }
 int rdoc_save(rdoc_t *d){
-    if(!d || !d->has_store || d->dead || !d->laid || !d->ntops) return 0;
-    int32_t T = d->tops[d->cur];
-    int i = seg_of(d, T);
-    int64_t off = (int64_t)(d->pg.start.off + d->pg.seg[i].off);
-    uint32_t st = rs_state_pack(d->pg.seg[i].st);
-    int32_t dy = T - d->lay.seg_top[i];
+    if(!d || !d->has_store || d->dead) return 0;
+    rpos_t p;
+    if(!shown_pos(d, &p)){ if(!d->pend.valid) return 0; p = d->pend; }   /* loading: the page shown before the load */
+    int64_t off = p.off; uint32_t st = p.st; int32_t dy = p.dy;
     if(d->saved && off == d->s_off && st == d->s_st && dy == d->s_dy){   /* unchanged: written only to become the last read */
         char last[RSTORE_PATH];
         if(rdoc_last_read_in(d->store, last, sizeof last, NULL) && !strcmp(last, d->key)) return 0;
@@ -345,7 +360,7 @@ int rdoc_save(rdoc_t *d){
     rstore_ent_t e; memset(&e, 0, sizeof e);
     snprintf(e.path, sizeof e.path, "%s", d->key);
     e.size = d->src.size; e.mtime_s = d->src.mtime_s; e.mtime_ns = d->src.mtime_ns;
-    e.off = off; e.state = st; e.dy = dy; e.permille = rdoc_permille(d);
+    e.off = off; e.state = st; e.dy = dy; e.permille = p.pm;
     rstore_put(&d->sb, &e);
     g_cache_ok = 0;                                          /* the cached copy is out of date from here */
     if(rstore_save(&d->sb, d->store) != 0) return RDOC_E_READ;

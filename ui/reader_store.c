@@ -38,7 +38,7 @@ static int num(const char *s, int64_t *v){
 static int parse(char *line, rstore_ent_t *e){
     char *f[9]; int k = 0; char *p = line;
     while(k < 9){ f[k++] = p; char *t = strchr(p, '\t'); if(!t) break; *t = 0; p = t + 1; }
-    if((k != 8 && k != 9) || strchr(f[k - 1], '\t')) return 0;
+    if((k != 8 && k != 9) || p != f[k - 1]) return 0;              /* p moved on: a tab followed the last field kept */
     int64_t st, dy, seq, pm = -1;
     if(!unhex(e->path, sizeof e->path, f[0], strlen(f[0])) || !num(f[1], &e->size) || !num(f[2], &e->mtime_s) ||
        !num(f[3], &e->mtime_ns) || !num(f[4], &e->off) || !num(f[5], &st) || !num(f[6], &dy) || !num(f[7], &seq)) return 0;

@@ -54,7 +54,9 @@ static char        g_dir[RD_MAXPATH];
 static rd_entry_t *g_ent;
 static int         g_nent, g_ent_cap;
 static lv_obj_t   *g_root, *g_title, *g_list, *g_doc, *g_pct, *g_zone[2];
-static uint32_t    g_hdr0, g_hdr1;             /* the header's objects: the root's children [g_hdr0, g_hdr1) */
+#define RD_HDR_MAX     16
+static lv_obj_t   *g_hdr[RD_HDR_MAX];          /* the header's objects, taken when it is built (themes may reorder */
+static int         g_nhdr;                     /* the root's children later: Braun's grille and panel go first) */
 static lv_timer_t *g_fill;                     /* list rows (folderbrowser.c fill timer) */
 static int         g_fill_i, g_trunc;
 static curvelist_t g_cl;
@@ -189,8 +191,11 @@ static void list_fill_cb(lv_timer_t *t){
     if(g_fill_i >= g_nent){ fill_stop(); lv_obj_update_layout(g_list); curvelist_update(&g_cl); }
 }
 static int32_t g_list_sy;                       /* the list's scroll position while a file is open */
+static char    g_rows_dir[RD_MAXPATH];          /* the folder whose rows the list holds */
+static char    g_list_sy_dir[RD_MAXPATH];       /* the folder g_list_sy belongs to */
 static void list_rebuild(void){
     fill_stop();
+    snprintf(g_rows_dir, sizeof g_rows_dir, "%s", g_dir);
     theme_title_text(g_title, strcmp(g_dir, RD_ROOT) == 0 ? "Reader" : base_name(g_dir));
     vlist_end(&g_vl);
     lv_obj_clean(g_list);
@@ -271,9 +276,8 @@ static void zone_cb(lv_event_t *e){
     (void)turn((int)(intptr_t)lv_event_get_user_data(e));
 }
 static void header_show(int on){
-    for(uint32_t i = g_hdr0; i < g_hdr1 && i < lv_obj_get_child_count(g_root); i++){
-        lv_obj_t *c = lv_obj_get_child(g_root, (int32_t)i);
-        if(on) lv_obj_remove_flag(c, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
+    for(int i = 0; i < g_nhdr; i++){
+        if(on) lv_obj_remove_flag(g_hdr[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(g_hdr[i], LV_OBJ_FLAG_HIDDEN);
     }
 }
 /* write where this file was left (on leaving the document or the screen, at power-off, when the screen goes off) */
@@ -293,6 +297,7 @@ static void list_show(void){
     lv_obj_add_flag(g_zone[0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(g_zone[1], LV_OBJ_FLAG_HIDDEN);
     if(lv_obj_has_flag(g_list, LV_OBJ_FLAG_HIDDEN)){            /* back from a file: its rows again, where they were */
         lv_obj_remove_flag(g_list, LV_OBJ_FLAG_HIDDEN);
+        if(strcmp(g_list_sy_dir, g_dir)) g_list_sy = 0;        /* the offset was another folder's: from the top */
         list_rebuild();
         if(g_list_sy > 0){ lv_obj_update_layout(g_list); lv_obj_scroll_to_y(g_list, g_list_sy, LV_ANIM_OFF); vlist_follow(&g_vl); curvelist_update(&g_cl); }
         g_list_sy = 0;
@@ -302,6 +307,7 @@ static void list_show(void){
 /* the list's rows go while a file is open (a long name's scrolling label would keep animating behind the page) */
 static void list_drop(void){
     g_list_sy = lv_obj_get_scroll_y(g_list);
+    snprintf(g_list_sy_dir, sizeof g_list_sy_dir, "%s", g_rows_dir);
     fill_stop();
     vlist_end(&g_vl);
     lv_obj_clean(g_list);
@@ -376,9 +382,9 @@ void reader_create(lv_obj_t *root){
     g_root = root;
     lv_obj_set_style_bg_color(root, TC(CANVAS), 0);
     lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
-    g_hdr0 = lv_obj_get_child_count(root);
+    uint32_t h0 = lv_obj_get_child_count(root);
     g_title = ui_header_cb(root, "Reader", back_cb);
-    g_hdr1 = lv_obj_get_child_count(root);
+    for(uint32_t i = h0; i < lv_obj_get_child_count(root) && g_nhdr < RD_HDR_MAX; i++) g_hdr[g_nhdr++] = lv_obj_get_child(root, (int32_t)i);
     g_list = lv_obj_create(root);                              /* folderbrowser.c's list */
     lv_obj_remove_style_all(g_list);
     lv_obj_set_pos(g_list, (360 - RD_ROW_W) / 2, 72);

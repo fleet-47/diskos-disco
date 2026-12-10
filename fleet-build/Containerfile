@@ -3,7 +3,10 @@
 # make and python3 are what ui/Makefile calls; git lets ui/tools/build_device.py list the tracked files.
 FROM ubuntu:24.04
 
+# gcc, libc6-dev and libcrypt-dev are the native tools `make host-render` links with (screen renders on
+# the host). The device build names the cross compiler explicitly and does not use them.
 RUN apt-get update && apt-get install -y --no-install-recommends make python3 git ca-certificates \
+        gcc libc6-dev libcrypt-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # The compiler archive is put in the build context by `nix run .#image`. ADD unpacks it to

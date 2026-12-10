@@ -173,7 +173,7 @@ rs_state_t rs_state_unpack(uint32_t v){
     return st;
 }
 
-/* ---- checkpoints and history -------------------------------------------------------------------------------------- */
+/* ---- checkpoints -------------------------------------------------------------------------------------- */
 static void cp_add(rs_doc_t *d, off_t off){
     int i = 0;
     while(i < d->ncp && d->cp[i] < off) i++;
@@ -187,24 +187,21 @@ static void cp_add(rs_doc_t *d, off_t off){
         d->ncp = k; d->stride *= 2;
     }
 }
-void rs_hist_push(rs_doc_t *d, rs_pos_t p){
-    d->hist[d->hhead] = p; d->hhead = (d->hhead + 1) % RS_HISTORY;
-    if(d->nhist < RS_HISTORY) d->nhist++;
+/* one read; a failure keeps its code in d->rerr */
+static int doc_read(rs_doc_t *d, off_t off, char *buf, size_t n){
+    int r = d->read(d->rctx, off, buf, n);
+    if(r == (int)n) return 0;
+    d->rerr = r < 0 ? r : 0;
+    return RS_E_READ;
 }
-int rs_hist_pop(rs_doc_t *d, rs_pos_t *p){
-    if(!d->nhist) return 0;
-    d->hhead = (d->hhead + RS_HISTORY - 1) % RS_HISTORY; d->nhist--;
-    *p = d->hist[d->hhead];
-    return 1;
-}
-void rs_hist_clear(rs_doc_t *d){ d->nhist = 0; d->hhead = 0; }
 
 int rs_doc_init(rs_doc_t *d, off_t size, rs_read_fn read, void *ctx){
     memset(d, 0, sizeof *d);
     d->size = size; d->read = read; d->rctx = ctx; d->stride = RS_CHUNK_BYTES;
     if(size >= 3){
         char b[3];
-        if(read(ctx, 0, b, 3) != 3) return -1;
+        int r = read(ctx, 0, b, 3);
+        if(r != 3){ d->rerr = r < 0 ? r : 0; return RS_E_READ; }
         if((unsigned char)b[0] == 0xEF && (unsigned char)b[1] == 0xBB && (unsigned char)b[2] == 0xBF) d->base = 3;
     }
     d->cp[0] = d->base; d->ncp = 1;
@@ -278,8 +275,8 @@ static int page_load(rs_doc_t *d, rs_pos_t start, uint32_t n, rs_page_t *pg){
     memset(pg, 0, offsetof(rs_page_t, seg));
     pg->start = start;
     pg->buf = malloc(n ? n : 1);
-    if(!pg->buf) return -2;
-    if(n && d->read(d->rctx, start.off, pg->buf, n) != (int)n){ free(pg->buf); pg->buf = NULL; return -1; }
+    if(!pg->buf) return RS_E_NOMEM;
+    if(n && doc_read(d, start.off, pg->buf, n)){ free(pg->buf); pg->buf = NULL; return RS_E_READ; }
     pg->n = n;
     rs_scan_t s; rs_scan_init(&s, start.off, start.st, start.st.flags & RS_CONT);
     d->nent = 0; d->overflow = 0; d->pfrom = start.off;
@@ -289,36 +286,38 @@ static int page_load(rs_doc_t *d, rs_pos_t start, uint32_t n, rs_page_t *pg){
            if(!s.cr && rs_pending(&s, &po, &pst) && po > start.off && po < start.off + (off_t)n) page_line(d, po, RS_C_LINE, pst); }   /* never between CR and LF */
     return 0;
 }
-int rs_page_at(rs_doc_t *d, rs_pos_t start, rs_page_t *pg){
-    if(start.off < d->base || start.off > d->size) return -3;
+int rs_page_at(rs_doc_t *d, rs_pos_t start, off_t min_end, rs_page_t *pg){
+    if(start.off < d->base || start.off > d->size || min_end < start.off) return RS_E_INTERNAL;
     off_t left = d->size - start.off;
     uint32_t n = left > RS_CHUNK_BYTES ? RS_CHUNK_BYTES : (uint32_t)left;
+    if(start.off + n != d->size && start.off + (off_t)n <= min_end) return RS_E_NOROOM;
     int r = page_load(d, start, n, pg); if(r) return r;
     if(start.off + n == d->size && !d->overflow){                      /* the rest of the file fits */
         pg->eof = 1; pg->end.off = d->size; pg->end.st = clean_state();
     } else {
-        int best = -1;
-        for(int i = 0; i < d->nent; i++) if(best < 0 || d->ent[i].cls >= d->ent[best].cls) best = i;
+        int best = -1;                                                 /* the last line start of the best class after min_end */
+        for(int i = 0; i < d->nent; i++)
+            if(d->ent[i].off > min_end && (best < 0 || d->ent[i].cls >= d->ent[best].cls)) best = i;
         uint32_t cut; rs_state_t st;
         if(best >= 0){
             cut = (uint32_t)(d->ent[best].off - start.off);
             st = d->ent[best].cls == RS_C_CLEAN ? clean_state() : forced(d->ent[best].st, 0);
-        } else {                                                       /* one line longer than the page */
-            cut = midline_cut(pg, 0, n);
+        } else if(!d->overflow){                                       /* one line reaches past min_end and the budget */
+            cut = midline_cut(pg, (uint32_t)(min_end - start.off), n);
             st = forced(line_state_at(d, pg, cut), 1);
-        }
-        if(cut == 0 || cut > n){ rs_page_free(pg); return -3; }
+        } else { rs_page_free(pg); return RS_E_NOROOM; }               /* the line cap ends before min_end is passed */
+        if(cut == 0 || cut > n || start.off + (off_t)cut <= min_end){ rs_page_free(pg); return RS_E_INTERNAL; }
         pg->n = cut; pg->end.off = start.off + cut; pg->end.st = st;
     }
-    if(segments(d, pg)){ rs_page_free(pg); return -3; }
+    if(segments(d, pg)){ rs_page_free(pg); return RS_E_INTERNAL; }
     return 0;
 }
 int rs_page_range(rs_doc_t *d, rs_pos_t start, rs_pos_t end, rs_page_t *pg){
-    if(start.off < d->base || end.off <= start.off || end.off > d->size || end.off - start.off > RS_CHUNK_BYTES) return -3;
+    if(start.off < d->base || end.off <= start.off || end.off > d->size || end.off - start.off > RS_CHUNK_BYTES) return RS_E_INTERNAL;
     int r = page_load(d, start, (uint32_t)(end.off - start.off), pg); if(r) return r;
     pg->end = end; pg->eof = end.off == d->size;
     if(pg->eof) pg->end.st = clean_state();
-    if(segments(d, pg)){ rs_page_free(pg); return -3; }
+    if(segments(d, pg)){ rs_page_free(pg); return RS_E_INTERNAL; }
     return 0;
 }
 void rs_page_drop_buf(rs_page_t *pg){ free(pg->buf); pg->buf = NULL; }
@@ -365,7 +364,7 @@ int rs_prev_start(rs_doc_t *d, rs_pos_t target){
     for(int i = 0; i < d->ncp; i++) if(d->cp[i] <= d->job.win) from = d->cp[i];
     d->job.from = from;
     d->job.buf = malloc(RS_SCAN_SLICE);
-    if(!d->job.buf) return -2;
+    if(!d->job.buf) return RS_E_NOMEM;
     rs_scan_init(&d->job.sc, from, clean_state(), 0);
     d->job.rhead = 0; d->job.rn = 0;
     if(from < target.off){                                           /* the checkpoint itself is a clean cut */
@@ -390,12 +389,12 @@ static void job_result(rs_doc_t *d, rs_pos_t *res){
     res->off = q; res->st = forced(d->job.win_st, 1);
 }
 int rs_prev_step(rs_doc_t *d, size_t maxbytes, rs_pos_t *result){
-    if(!d->job.active) return -1;
+    if(!d->job.active) return RS_E_INTERNAL;
     if(maxbytes > RS_SCAN_SLICE) maxbytes = RS_SCAN_SLICE;
     off_t pos = d->job.sc.pos, T = d->job.target.off;
     if(pos < T){
         size_t n = (size_t)(T - pos < (off_t)maxbytes ? T - pos : (off_t)maxbytes);
-        if(d->read(d->rctx, pos, d->job.buf, n) != (int)n){ rs_prev_cancel(d); return -1; }
+        if(doc_read(d, pos, d->job.buf, n)){ rs_prev_cancel(d); return RS_E_READ; }
         for(size_t i = 0; i < n; i++){                                /* inside the window: where a long line could be cut */
             off_t q = pos + (off_t)i;
             if(q < d->job.win) continue;

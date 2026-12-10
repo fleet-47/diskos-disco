@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Reader: where each file was left (no LVGL). One line per file in READER_STORE_FILE, at most RSTORE_MAX files (the
+/* Internal to the reader document (reader_doc.c; reader_view.c takes READER_STORE_FILE). Reader: where each file was left (no LVGL). One line per file in READER_STORE_FILE, at most RSTORE_MAX files (the
  * least recently read is dropped), written whole through a temporary file, fsync and rename (as queue.c). */
 #ifndef READER_STORE_H
 #define READER_STORE_H
@@ -14,14 +14,16 @@
 typedef struct {
     char path[RSTORE_PATH];
     int64_t size, mtime_s, mtime_ns;   /* identify the file: a different size or time means it was replaced */
-    int64_t off;                       /* the top visible segment's start (a valid page start) */
+    int64_t off;                       /* the start of the segment holding the page top (a valid chunk start) */
     uint32_t state;                    /* its cut state (rs_state_pack) */
-    int32_t dy;                        /* pixels scrolled into that segment */
+    int32_t dy;                        /* the page top, in pixels below that segment's top */
     uint32_t seq;                      /* larger = read more recently */
 } rstore_ent_t;
 typedef struct { rstore_ent_t e[RSTORE_MAX]; int n; } rstore_t;
 
-int  rstore_load(rstore_t *s, const char *file);    /* 0; a missing or unreadable file gives an empty store */
+/* 0 (a missing file gives an empty store), or -1: the file exists but could not be read whole; then s is empty
+ * and must not be saved, or the other files' positions would be lost */
+int  rstore_load(rstore_t *s, const char *file);
 const rstore_ent_t *rstore_find(const rstore_t *s, const char *path);
 void rstore_put(rstore_t *s, const rstore_ent_t *e);   /* replace or add (dropping the oldest when full); newest seq */
 int  rstore_save(const rstore_t *s, const char *file); /* 0, or -1 (not saved, or saved without a durable rename) */

@@ -1,7 +1,7 @@
 lv_markdown (https://github.com/prestonbrown/lv_markdown), commit 77ec2c0c91614a50575a44c39d8db52c057ae681
 (2026-02-12): src/lv_markdown.{c,h}, src/lv_markdown_style.{c,h}, deps/md4c/md4c.{c,h} and LICENCE.txt. MIT
 (LICENCE.txt); the bundled md4c (Martin Mitas, MIT, licence in the md4c.c/md4c.h headers) is unmodified.
-Used by the Reader (ui/reader.c).
+Used by the Reader (ui/reader_view.c).
 
 Patched for the vendored LVGL 9.2.2 (lv_markdown targets a newer LVGL); every other file is as upstream:
 

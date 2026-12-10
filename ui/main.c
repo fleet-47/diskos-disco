@@ -3030,6 +3030,7 @@ int ui_theme_reload(const char *screen){
     for(int fd = 3; fd < 1024; fd++){ int fl = fcntl(fd, F_GETFD); if(fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC); }
     fflush(stderr);
     handoff_signal_reset();
+    reader_save_position();   /* where an open book was left: the process is replaced below */
     setenv("DISKOS_THEME_RELOAD", "1", 1);
     char *ua[3]; ua[0] = "mq_ui"; ua[1] = (char *)(screen ? screen : "home"); ua[2] = NULL;
     /* Re-exec the image that is RUNNING (the launcher's verified private copy, or whichever build fell back), never the

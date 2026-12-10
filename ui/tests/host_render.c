@@ -261,6 +261,37 @@ static void audit_vertical(lv_obj_t *o){
     for(uint32_t i=0;i<lv_obj_get_child_count(o);i++)audit_vertical(lv_obj_get_child(o,i));
 }
 static void nav_wait(int ms){for(int i=0;i<ms;i+=10){lv_tick_inc(10);simple_refresh_budget(lv_anim_count_running()>0||nav_pointer.state==LV_INDEV_STATE_PRESSED);zthumb_tick();if(th_zune())zune_ui_tick();lv_timer_handler();}}
+/* Reader: open READER_FILE, then READER_TURNS: n next, p previous, e next to the last page, s next until the chunk
+ * changes; a count may follow a letter (n25). After every turn: wait for the page, print where it is, and check it
+ * against LVGL (reader_view_check: no line cut, page box inside the circle). */
+static void review_reader(void){
+    void reader_test_open(const char*); int reader_test_turn(int); int reader_view_where(long long*,int*); int reader_view_check(char*,size_t,int32_t*,int*);
+    char msg[320]; int32_t pitch; int lines, bad = 0, turns = 0;
+    long long ch; int top;
+    reader_test_open(getenv("READER_FILE"));
+    for(int k = 0; k < 2000 && reader_view_where(&ch, &top); k++) nav_wait(20);
+    nav_wait(100);
+    bad += reader_view_check(msg, sizeof msg, &pitch, &lines) != 0;
+    printf("READER open chunk=%lld top=%d pitch=%d lines=%d check=%s\n", ch, top, pitch, lines, msg);
+    const char *t = getenv("READER_TURNS");
+    for(; t && *t; ){
+        char op = *t++; int n = 1;
+        if(*t >= '0' && *t <= '9'){ n = atoi(t); while(*t >= '0' && *t <= '9') t++; }
+        if(op == 'e' || op == 's') n = 1000000;
+        long long ch0 = ch;
+        for(int i = 0; i < n; i++){
+            int r = reader_test_turn(op == 'p' ? -1 : 1);
+            for(int k = 0; k < 20000 && reader_view_where(&ch, &top); k++) nav_wait(20);
+            nav_wait(20); turns++;
+            bad += reader_view_check(msg, sizeof msg, &pitch, &lines) != 0;
+            printf("READER turn %d %c r=%d chunk=%lld top=%d lines=%d check=%s\n", turns, op, r, ch, top, lines, msg);
+            if(r == 3) break;                                             /* RDOC_AT_EDGE */
+            if(op == 's' && ch != ch0) break;
+        }
+    }
+    nav_wait(300);
+    printf("READER %s (%d pages checked badly)\n", bad ? "CHECK FAILED" : "CHECK OK", bad);
+}
 static void nav_touch(lv_point_t point,int ms){
     nav_pointer.point=point;nav_pointer.state=LV_INDEV_STATE_PRESSED;nav_wait(ms);
     nav_pointer.state=LV_INDEV_STATE_RELEASED;nav_wait(40);
@@ -1806,7 +1837,7 @@ int main(int argc, char **argv){
         else if(!strcmp(page,"search")){if(getenv("SEARCH_RECENT")){cfg_set_str("search_r1","boris");cfg_set_str("search_r2","alpha band");cfg_set_str("search_r3","northern");}scr=SCR_SEARCH;}
         else if(!strcmp(page,"battery")){void usage_demo(int);scr=SCR_USAGE;screen_show(scr);usage_demo(getenv("CHG")!=NULL);}
         else if(!strcmp(page,"discoopts")){void settings_open_disco(void);setlist_open("Display");scr=SCR_SETLIST;screen_show(scr);settings_open_disco();}
-        else if(!strcmp(page,"reader")){reader_open();scr=SCR_READER;}   /* READER_FILE: a .md in /tmp/sdcard; READER_NEXT: then Next */
+        else if(!strcmp(page,"reader")){reader_open();scr=SCR_READER;}   /* READER_FILE: a .md in /tmp/sdcard; READER_TURNS: then turn pages */
         else if(!strncmp(page,"scr",3)){scr=atoi(page+3);}
         else if(!strcmp(page,"weather")){void weather_demo(void);scr=SCR_WEATHER;screen_show(scr);if(!getenv("WX_EMPTY"))weather_demo();if(getenv("WX_LOCATION")){lv_obj_t*l=find_text(screen_get_root(scr),"Amsterdam");assert(l);lv_label_set_text(l,getenv("WX_LOCATION"));assert(lv_obj_get_width(l)==272&&lv_label_get_long_mode(l)==LV_LABEL_LONG_DOT);}}
         else if(!strcmp(page,"low")){home_set_status(10,0,1,1);void usage_note_battery(int,int);usage_note_battery(10,0);}else if(!strcmp(page,"charging"))home_set_status(67,1,1,1);
@@ -1821,8 +1852,7 @@ int main(int argc, char **argv){
         screen_show(scr);
         if(th_zune())zune_status_refresh();
         if(getenv("FB_FIXTURE")){folderbrowser_open();nav_wait(500);if(getenv("FB_SCROLL")){lv_obj_t *list=NULL;lv_obj_t*r=screen_get_root(SCR_FOLDER);for(uint32_t i=0;i<lv_obj_get_child_count(r);i++){lv_obj_t*c=lv_obj_get_child(r,i);if(lv_obj_get_scroll_dir(c)==LV_DIR_VER&&lv_obj_get_y(c)==124){list=c;break;}}assert(list);lv_obj_scroll_to_y(list,atoi(getenv("FB_SCROLL")),LV_ANIM_OFF);nav_wait(500);}}
-        if(!strcmp(page,"reader")&&getenv("READER_FILE")){void reader_test_open(const char*);void reader_test_next(void);
-            reader_test_open(getenv("READER_FILE"));nav_wait(1500);if(getenv("READER_NEXT")){reader_test_next();nav_wait(1500);}}
+        if(!strcmp(page,"reader")&&getenv("READER_FILE"))review_reader();
         if(getenv("ZUNE_CONFIRM")){void system_preview_confirmation(int);system_preview_confirmation(atoi(getenv("ZUNE_CONFIRM")));nav_wait(150);}
         if(getenv("REVIEW_ZUNE_USB")){
             void modes_test_output_route(int);screen_show(SCR_WORKMODE);nav_wait(100);lv_obj_t*root=screen_get_root(SCR_WORKMODE);

@@ -50,7 +50,7 @@ static int parse(char *line, rstore_ent_t *e){
 int rstore_load(rstore_t *s, const char *file){
     s->n = 0;
     FILE *f = fopen(file, "r");
-    if(!f) return 0;
+    if(!f) return errno == ENOENT ? 0 : -1;
     char line[RSTORE_PATH * 2 + 128];
     int first = 1;
     while(fgets(line, sizeof line, f)){
@@ -64,7 +64,9 @@ int rstore_load(rstore_t *s, const char *file){
         rstore_ent_t e;
         if(s->n < RSTORE_MAX && parse(line, &e) && !rstore_find(s, e.path)) s->e[s->n++] = e;
     }
+    int bad = ferror(f);
     fclose(f);
+    if(bad){ s->n = 0; return -1; }
     return 0;
 }
 const rstore_ent_t *rstore_find(const rstore_t *s, const char *path){

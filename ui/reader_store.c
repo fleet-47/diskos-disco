@@ -34,17 +34,18 @@ static int num(const char *s, int64_t *v){
     if(errno || *end) return 0;
     *v = x; return 1;
 }
-/* one line: hexpath size mtime_s mtime_ns off state dy seq, tab separated */
+/* one line: hexpath size mtime_s mtime_ns off state dy seq [permille], tab separated (permille: added later, optional) */
 static int parse(char *line, rstore_ent_t *e){
-    char *f[8]; int k = 0; char *p = line;
-    while(k < 8){ f[k++] = p; char *t = strchr(p, '\t'); if(!t) break; *t = 0; p = t + 1; }
-    if(k != 8 || strchr(f[7], '\t')) return 0;
-    int64_t st, dy, seq;
+    char *f[9]; int k = 0; char *p = line;
+    while(k < 9){ f[k++] = p; char *t = strchr(p, '\t'); if(!t) break; *t = 0; p = t + 1; }
+    if((k != 8 && k != 9) || strchr(f[k - 1], '\t')) return 0;
+    int64_t st, dy, seq, pm = -1;
     if(!unhex(e->path, sizeof e->path, f[0], strlen(f[0])) || !num(f[1], &e->size) || !num(f[2], &e->mtime_s) ||
        !num(f[3], &e->mtime_ns) || !num(f[4], &e->off) || !num(f[5], &st) || !num(f[6], &dy) || !num(f[7], &seq)) return 0;
+    if(k == 9 && (!num(f[8], &pm) || pm < 0 || pm > 1000)) return 0;
     if(e->size < 0 || e->off < 0 || e->off > e->size || st < 0 || st > 0xFFFFFFFFLL || dy < 0 || dy > 0x7FFFFFFFLL ||
        seq < 0 || seq > 0xFFFFFFFFLL) return 0;
-    e->state = (uint32_t)st; e->dy = (int32_t)dy; e->seq = (uint32_t)seq;
+    e->state = (uint32_t)st; e->dy = (int32_t)dy; e->seq = (uint32_t)seq; e->permille = (int32_t)pm;
     return 1;
 }
 int rstore_load(rstore_t *s, const char *file){
@@ -95,8 +96,9 @@ int rstore_save(const rstore_t *s, const char *file){
     for(int i = 0; i < s->n && ok; i++){
         const rstore_ent_t *e = &s->e[i];
         for(const char *p = e->path; *p && ok; p++) if(fprintf(f, "%02X", (unsigned char)*p) < 0) ok = 0;
-        if(ok && fprintf(f, "\t%lld\t%lld\t%lld\t%lld\t%lu\t%ld\t%lu\n", (long long)e->size, (long long)e->mtime_s,
+        if(ok && fprintf(f, "\t%lld\t%lld\t%lld\t%lld\t%lu\t%ld\t%lu", (long long)e->size, (long long)e->mtime_s,
                          (long long)e->mtime_ns, (long long)e->off, (unsigned long)e->state, (long)e->dy, (unsigned long)e->seq) < 0) ok = 0;
+        if(ok && (e->permille >= 0 && e->permille <= 1000 ? fprintf(f, "\t%ld\n", (long)e->permille) : fputs("\n", f)) < 0) ok = 0;
     }
     if(ferror(f) || fflush(f) != 0) ok = 0;
     if(ok && fsync(fd) != 0) ok = 0;

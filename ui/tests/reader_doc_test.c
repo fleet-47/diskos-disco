@@ -12,7 +12,8 @@
  *   start (through remembered seams, then searches) shows every row once; 4 a saved page reopens as the same page and
  *   Previous from it continues without a gap; 5 the position file: bounded, damaged lines skipped, an unreadable file
  *   never overwritten, an unchanged page not rewritten, a replaced file starts from the beginning; 6 nothing is read
- *   while a page is just shown, and Next cancels a pending search.
+ *   while a page is just shown, and Next cancels a pending search; 7 the last-read book and each book's progress, read
+ *   without opening it (unread, started, finished), and a saved page kept when the page height changes.
  * Built twice: with the shipping budgets, and with small ones (READER_SMALL) so seams, forced cuts, ring overflow and
  * searches happen all the time. */
 #include "../reader_doc_int.h"
@@ -100,7 +101,7 @@ static int fv_finish(void *v, rdoc_layout_t *o){
 static void fv_show(void *v, int32_t T, int32_t h){ (void)v; V.T = T; V.h = h; V.shown++; }
 static void fv_steps(void *v, int on){ (void)v; V.steps = on; }
 static void fv_destroy(void *v){ (void)v; }
-static const rdoc_view_t FV = { FV_ROOM, fv_clear, fv_append, fv_end, fv_finish, fv_show, fv_steps, fv_destroy };
+static rdoc_view_t FV = { FV_ROOM, fv_clear, fv_append, fv_end, fv_finish, fv_show, fv_steps, fv_destroy };   /* room: varied */
 
 static int last_ev = -1, last_err;
 static void cb(void *ctx, rdoc_ev_t ev, int err){ (void)ctx; last_ev = (int)ev; last_err = err; }
@@ -121,7 +122,7 @@ static page_t page_now(rdoc_t *d){
         if(V.fr[i].a >= 0){ if(p.first < 0) p.first = V.fr[i].a; p.last = V.fr[i].b; }
         p.used = r->bot - p.T; p.nrows++;
     }
-    if(p.h > FV_ROOM) cut_rows++;
+    if(p.h > FV.room) cut_rows++;
     return p;
 }
 static int page_eq(page_t a, page_t b){ return a.chunk == b.chunk && a.T == b.T && a.h == b.h; }
@@ -223,7 +224,7 @@ static int run_doc(const char *label, int md, int verbose, int *md_eq, int *md_a
         if(r == RDOC_PENDING) seams_fwd++;
         pump(d);
         page_t nx = page_now(d);
-        if(cur.chunk == nx.chunk && nx.nrows && nx.T + nx.firsth - cur.T <= FV_ROOM) short_pages++;   /* the next page's first row would have fitted */
+        if(cur.chunk == nx.chunk && nx.nrows && nx.T + nx.firsth - cur.T <= FV.room) short_pages++;   /* the next page's first row would have fitted */
         /* Next then Previous comes back to the same page, and Next again to the same next page */
         r = rdoc_turn(d, -1); assert(r == RDOC_SHOWN || r == RDOC_PENDING || r == RDOC_FINDING); pump(d);
         page_t back = page_now(d);
@@ -337,6 +338,48 @@ static void store_tests(const char *dir){
     unlink(store);
 }
 
+/* ---- 7: where books were left, read without opening them; a page height change keeps the saved page ---- */
+static void shelf_tests(const char *store, int pages){
+    int err; unlink(store);
+    char path[256]; int pm = -2;
+    CHECK("no position file: no last-read book", rdoc_last_read_in(store, path, sizeof path, &pm) == 0 && rdoc_progress_in(store, "/a.md") == -1);
+    rdoc_t *d = open_mem("/a.md", 1, store, &err);
+    for(int i = 0; i < pages / 3; i++){ if(rdoc_turn(d, 1) == RDOC_AT_EDGE) break; pump(d); }
+    int pa = rdoc_permille(d);
+    assert(rdoc_close(d) == 0);
+    d = open_mem("/b.md", 1, store, &err);
+    while(rdoc_turn(d, 1) != RDOC_AT_EDGE) pump(d);
+    int pb = rdoc_permille(d);
+    assert(rdoc_close(d) == 0);
+    CHECK("the last page's progress is 1000; a page a third in is between", pb == RDOC_FINISHED && pa > 250 && pa < 450);
+    CHECK("last read: the most recently read book, with its progress", rdoc_last_read_in(store, path, sizeof path, &pm) == 1 && !strcmp(path, "/b.md") && pm == RDOC_FINISHED);
+    CHECK("progress of a started, a finished and an unread book", rdoc_progress_in(store, "/a.md") == pa && rdoc_progress_in(store, "/b.md") == RDOC_FINISHED &&
+          rdoc_progress_in(store, "/never.md") == -1);
+    d = open_mem("/a.md", 1, store, &err); assert(rdoc_close(d) == 0);    /* opened again, unchanged: now the last read */
+    CHECK("reopening an older book makes it the last read", rdoc_last_read_in(store, path, sizeof path, &pm) == 1 && !strcmp(path, "/a.md") && pm == pa);
+    /* the page height changes (the header went away): the saved page's first line is still the first line shown */
+    int tested = 0;
+    for(int k = 1; k < pages; k += pages / 7 + 1){
+        FV.room = FV_ROOM;
+        d = open_mem("/g.md", 1, store, &err);
+        for(int i = 0; i < k; i++){ if(rdoc_turn(d, 1) == RDOC_AT_EDGE) break; pump(d); }
+        page_t want = page_now(d); assert(rdoc_close(d) == 0);
+        FV.room = FV_ROOM + 20;
+        d = open_mem("/g.md", 1, store, &err);
+        page_t got = page_now(d);
+        int ok = got.first == want.first && !cut_rows;
+        if(!ok) printf("  height change after %d pages: first line %lld, saved %lld\n", k, (long long)got.first, (long long)want.first);
+        int r = rdoc_turn(d, -1);                                    /* and Previous from there leaves nothing out */
+        if(ok && r != RDOC_AT_EDGE){ pump(d); page_t pv = page_now(d); for(off_t q = pv.last; q < got.first; q++) if(!blank(M.p[q])) ok = 0; if(pv.last > got.first) ok = 0; }
+        rdoc_close(d);
+        if(!ok){ tested = -1; break; }
+        tested++;
+    }
+    FV.room = FV_ROOM;
+    CHECK("resume after the page height changes: same first line, Previous continues", tested > 0);
+    unlink(store);
+}
+
 /* ---- 6: no background reads; Next cancels a search ---- */
 static void idle_tests(const char *store, int pages){
     int err; unlink(store);
@@ -405,6 +448,7 @@ int main(void){
     char store[1024]; snprintf(store, sizeof store, "%s/diskos_reader.tsv", dir);
     CHECK("book: a saved page reopens as the same page; Previous from it leaves nothing out", resume(store, pages));
     idle_tests(store, pages);
+    shelf_tests(store, pages);
     store_tests(dir);
     free(M.p);
     printf("%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);

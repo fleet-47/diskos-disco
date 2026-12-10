@@ -30,7 +30,9 @@
 
 #define RV_TICK_MS   16                     /* the step timer, as the list fill timers */
 #define RV_ROWS_MAX  65536                  /* rows in a chunk, at most (one per source byte is far more than a chunk) */
-#define RV_END_TEXT  "End of file"          /* the last page's final row */
+#define RV_END_TEXT  "End of book"          /* the last page's final row */
+#define RV_LEADING_X2 3                     /* body line pitch = 1.5 x the font size (book leading), in halves */
+#define RV_PARA_EXTRA 10                    /* a paragraph break is this much more than a line break */
 
 /* ---- the SD source ------------------------------------------------------------------------------------------------- */
 typedef struct { char path[1024]; int64_t size, mt_s, mt_ns; } rv_file_t;
@@ -68,13 +70,22 @@ typedef struct {
 } rv_t;
 static rv_t *g_rv;                          /* the open view (one document at a time); host checks read it */
 
+/* the body font's size in px: ui_font_user(16) is 14 / 16 / 18 at Settings > Display > Font Size Small / Medium / Large
+ * (ui.c ui_font_user) */
+static int body_px(void){ int fs = theme_font_size(); return fs == 0 ? 14 : fs == 2 ? 18 : 16; }
 static void style_init(lv_markdown_style_t *s){
     lv_markdown_style_init(s);
     s->body_font = ui_font_user(16);                           /* follows Settings > Display > Font Size */
     s->body_color = TC(TEXT_PRIMARY);
-    static const int H[6] = { 28, 24, 22, 20, 18, 18 };
+    /* book leading: line pitch (font line height + line space) = 1.5 x the font size, never less than the font's own
+     * line height. Montserrat 14 / 16 / 18 have line heights 20 / 24 / 21 (lvgl/src/font): line space 1 / 0 / 6. */
+    int32_t pitch = (body_px() * RV_LEADING_X2 + 1) / 2, lh = lv_font_get_line_height(s->body_font);
+    s->line_spacing = pitch > lh ? pitch - lh : 0;
+    s->paragraph_spacing = s->line_spacing + RV_PARA_EXTRA;
+    static const int H[6] = { 22, 20, 18, 18, 16, 16 };        /* ui_font_cjk has 16, 18, 20 and 22 */
     for(int i = 0; i < 6; i++){ s->heading_font[i] = ui_font_cjk(H[i]); s->heading_color[i] = TC(TEXT_PRIMARY); }
-    s->bold_font = s->italic_font = s->bold_italic_font = NULL;   /* letter spacing, underline: one font per text block */
+    s->bold_font = s->italic_font = s->bold_italic_font = NULL;   /* letter spacing, a softer colour: one font per block */
+    s->italic_color = TC(TEXT_SECONDARY);
     s->code_font = NULL;                                       /* the body font */
     s->code_color = TC(TEXT_SECONDARY);
     s->code_bg_color = TC(SURFACE_STRONG);
@@ -253,6 +264,16 @@ rdoc_t *rdoc_open(const char *path, struct lv_obj_t *window, rdoc_cb cb, void *c
     return d;
 }
 
+/* ---- where books were left ---------------------------------------------------------------------------------------- */
+int rdoc_last_read(char *path, size_t cap, int *permille){
+    if(!rdoc_last_read_in(READER_STORE_FILE, path, cap, permille)) return 0;
+    if(!sd_io_begin()) return 0;                               /* the book must still be there */
+    struct stat st; int ok = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    sd_io_end();
+    return ok;
+}
+int rdoc_progress(const char *path){ return rdoc_progress_in(READER_STORE_FILE, path); }
+
 /* host renders (tests/host_render.c review_reader): check the shown page against LVGL itself. Every line of every text block on the page is measured
  * independently of the view's row table (spangroups with lv_spangroup_set_max_lines + get_expand_height, labels with
  * lv_label_get_letter_pos on every character) and must lie wholly inside or wholly outside the page; the page box must
@@ -262,7 +283,7 @@ static void chk_line(int32_t top, int32_t bot, int32_t y1, int32_t y2, const cha
     if(bot <= y1 || top >= y2) return;
     if(top < y1 || bot > y2){ if(!chk_bad) snprintf(chk_msg, sizeof chk_msg, "%s line %d-%d cut by page %d-%d", what, top, bot, y1, y2); chk_bad++; }
 }
-static int chk_body; static const lv_font_t *chk_font;
+static int chk_body, chk_heads; static const lv_font_t *chk_font;
 static void chk_walk(lv_obj_t *o, int32_t y1, int32_t y2){
     uint32_t n = lv_obj_get_child_count(o);
     for(uint32_t i = 0; i < n; i++){
@@ -275,6 +296,7 @@ static void chk_walk(lv_obj_t *o, int32_t y1, int32_t y2){
             static int32_t bots[2048]; int k = sg_measure(c, bots, 2048);
             int32_t ls = lv_obj_get_style_text_line_space(c, LV_PART_MAIN), top = 0;
             int body = lv_obj_get_style_text_font(c, LV_PART_MAIN) == chk_font;
+            if(!body && a.y1 >= y1 && a.y1 < y2) chk_heads++;              /* a heading starts on this page */
             for(int j = 0; j < k; j++){
                 chk_line(a.y1 + top, a.y1 + bots[j], y1, y2, "span");
                 if(body && a.y1 + top >= y1 && a.y1 + bots[j] <= y2) chk_body++;
@@ -297,12 +319,12 @@ int reader_view_where(long long *chunk, int *top){
     *chunk = (long long)c; *top = (int)t;
     return busy;
 }
-int reader_view_check(char *msg, size_t cap, int32_t *pitch, int *lines){
+int reader_view_check(char *msg, size_t cap, int32_t *pitch, int *lines, struct lv_obj_t *extra){
     rv_t *v = g_rv;
     if(!v){ snprintf(msg, cap, "no document"); return 1; }
     lv_obj_update_layout(v->clip);
     lv_area_t k; lv_obj_get_coords(v->clip, &k);
-    chk_bad = 0; chk_msg[0] = 0; chk_body = 0; chk_font = v->style.body_font;
+    chk_bad = 0; chk_msg[0] = 0; chk_body = 0; chk_heads = 0; chk_font = v->style.body_font;
     chk_walk(v->col, k.y1, k.y2 + 1);
     int32_t cx[2] = { k.x1, k.x2 + 1 }, cy[2] = { k.y1, k.y2 + 1 }, worst = 0;
     for(int i = 0; i < 2; i++) for(int j = 0; j < 2; j++){
@@ -310,9 +332,18 @@ int reader_view_check(char *msg, size_t cap, int32_t *pitch, int *lines){
         if(d2 > worst) worst = d2;
     }
     if(worst >= 180 * 180 && !chk_bad){ snprintf(chk_msg, sizeof chk_msg, "page box corner outside the circle (r^2 %d)", worst); chk_bad++; }
+    if(extra && !lv_obj_has_flag(extra, LV_OBJ_FLAG_HIDDEN)){          /* the progress label too */
+        lv_obj_update_layout(extra);
+        lv_area_t e; lv_obj_get_coords(extra, &e);
+        int32_t ex[2] = { e.x1, e.x2 + 1 }, ey[2] = { e.y1, e.y2 + 1 };
+        for(int i = 0; i < 2; i++) for(int j = 0; j < 2; j++){
+            int32_t dx = ex[i] - 180, dy = ey[j] - 180;
+            if(dx * dx + dy * dy >= 180 * 180 && !chk_bad){ snprintf(chk_msg, sizeof chk_msg, "progress label corner outside the circle"); chk_bad++; }
+        }
+    }
     *pitch = lv_font_get_line_height(chk_font) + v->style.line_spacing;
     *lines = chk_body;
-    snprintf(msg, cap, "%s (page box %d,%d %dx%d, farthest corner %.1f px from the centre)", chk_bad ? chk_msg : "ok",
-             k.x1, k.y1, lv_area_get_width(&k), lv_area_get_height(&k), __builtin_sqrt((double)worst));
+    snprintf(msg, cap, "%s headings=%d (page box %d,%d %dx%d, farthest corner %.1f px from the centre)", chk_bad ? chk_msg : "ok",
+             chk_heads, k.x1, k.y1, lv_area_get_width(&k), lv_area_get_height(&k), __builtin_sqrt((double)worst));
     return chk_bad;
 }

@@ -37,10 +37,11 @@ typedef struct {
     const lv_font_t * heading_font[6];
     lv_color_t         heading_color[6];
 
-    /* Emphasis. NULL = use fallback (faux bold / underline) */
+    /* Emphasis. NULL = use fallback (faux bold / italic_color) */
     const lv_font_t * bold_font;
     const lv_font_t * italic_font;
     const lv_font_t * bold_italic_font;
+    lv_color_t         italic_color;         /**< Italic without italic_font: drawn in this colour (diskOS patch 5) */
 
     /* Inline code */
     const lv_font_t * code_font;             /**< NULL = use body_font */

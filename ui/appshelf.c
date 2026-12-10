@@ -220,6 +220,7 @@ static void open_cb(lv_event_t *e){
     if(!strcmp(a->exec, APP_BUILTIN_SHELF)){discshelf_landing();return;}
     if(!strcmp(a->exec, APP_BUILTIN_SPHERE)){ sphere_ui_landing(); return; }   /* Static guard; initialize SongSphere only after Open. */
     if(!strcmp(a->exec, APP_BUILTIN_ROULETTE)){ screen_show(SCR_ROULETTE); return; }   /* its own vinyl landing page */
+    if(!strcmp(a->exec, APP_BUILTIN_READER)){ reader_landing(); return; }   /* its tagline names the book read last */
     applanding_icon(a->icon);
     applanding_show(a->name, a->tagline, a->about, a->button, a->exec);
 }

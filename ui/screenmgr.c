@@ -179,6 +179,7 @@ static void transition_core(int from, int to, int dir)
     else if (to == SCR_SAVER) saver_show_sync();
     else if (to == SCR_NOWPLAYING) ui_np_rescroll();   /* long titles scroll a while, then settle */
     else if (to == SCR_PLVIEW) plview_refresh();   /* fresh song list every entry (no stale tap positions) */
+    else if (to == SCR_READER) reader_entered();   /* a book open when the screen was released opens again */
     else if (to == SCR_LIBRARY) library_refresh(); /* pick up playlists created (NP New Playlist) or imported
                                                     * (Settings) elsewhere, without needing a restart */
 

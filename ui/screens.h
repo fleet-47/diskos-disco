@@ -562,3 +562,4 @@ void reader_landing(void);
 int  reader_back_consumed(void);   /* a document closes, a folder goes up */
 void reader_release(void);         /* the screen is fully hidden: save the position, free the page */
 void reader_save_position(void);   /* where the open file was left (power-off, screen off) */
+void reader_entered(void);         /* the screen is being shown: a book open when it was released opens again */

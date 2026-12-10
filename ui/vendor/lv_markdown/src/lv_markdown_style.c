@@ -19,10 +19,11 @@ void lv_markdown_style_init(lv_markdown_style_t * style)
         style->heading_color[i] = lv_color_black();
     }
 
-    /* Emphasis fonts: NULL = use fallback (faux bold / underline) */
+    /* Emphasis fonts: NULL = use fallback (faux bold / a softer colour) */
     style->bold_font        = NULL;
     style->italic_font      = NULL;
     style->bold_italic_font = NULL;
+    style->italic_color     = lv_color_make(110, 110, 110);   /* diskOS patch 5: italic fallback colour */
 
     /* Inline code */
     style->code_font          = NULL;

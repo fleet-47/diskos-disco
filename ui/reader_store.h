@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Internal to the reader document (reader_doc.c; reader_view.c takes READER_STORE_FILE). Reader: where each file was left (no LVGL). One line per file in READER_STORE_FILE (8, 9 or 11 fields), at most RSTORE_MAX files (the
+/* Internal to the reader document (reader_doc.c; reader_view.c takes READER_STORE_FILE). Reader: where each file was left (no LVGL). One line per file in READER_STORE_FILE, as reader-5
+ * writes it, each followed by an anchor line (reader_store.c) with its layout key and block, at most RSTORE_MAX files (the
  * least recently read is dropped), written whole through a temporary file, fsync and rename (as queue.c). */
 #ifndef READER_STORE_H
 #define READER_STORE_H
@@ -18,7 +19,7 @@ typedef struct {
     uint32_t state;                    /* its cut state (rs_state_pack) */
     int32_t dy;                        /* the page top, in pixels below that segment's top */
     int32_t permille;                  /* reading progress at that page, 0-1000 (1000: the last page); -1 not recorded */
-    int32_t key;                       /* the layout key the page was laid out with (rdoc_view_t.key); 0: saved by reader-5 */
+    int32_t key;                       /* the layout key the page was laid out with (rdoc_view_t.key); 0: saved by reader-5, or no matching anchor line */
     int32_t blk;                       /* the block of that segment holding the page top (0: the first) */
     uint32_t seq;                      /* larger = read more recently */
 } rstore_ent_t;

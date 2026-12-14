@@ -17,7 +17,10 @@
  *   chunk load keeping the page that was on screen; 8 hostile files: a long spaceless line of multi-byte characters
  *   (every cut on a character boundary), NUL bytes (none reaches the renderer), thousands of tiny lines (no chunk over
  *   the line cap, searched chunks included); 9 a saved page reopened under another layout (narrower, wider or taller
- *   rows, or a position saved by reader-5 with no layout key) starts at the top of the block that held its first line.
+ *   rows, or a position saved by reader-5 with no layout key) starts at the top of the block that held its first line;
+ *   10 the position file and reader-5 (0ac641cd), which a trial build can be rolled back to: reader-5 reads every entry this
+ *   build writes, a file reader-5 rewrote keeps every entry here (each reopens as a reader-5 position), and the anchor line
+ *   that carries an entry's layout key and block counts only right after the line it repeats.
  * Built twice: with the shipping budgets, and with small ones (READER_SMALL) so seams, forced cuts, ring overflow and
  * searches happen all the time. */
 #include "../reader_doc_int.h"
@@ -25,6 +28,7 @@
 #include "../vendor/lv_markdown/deps/md4c/md4c.h"
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -460,7 +464,7 @@ static void store_tests(const char *dir){
         rdoc_turn(d, 1); pump(d);
         assert(rdoc_close(d) == 0);
     }
-    CHECK("position file keeps at most 50 files", lines_in(store) == 1 + RSTORE_MAX);
+    CHECK("position file keeps at most 50 files (a line and its anchor line each)", lines_in(store) == 1 + 2 * RSTORE_MAX);
     rdoc_t *d = open_mem("/tmp/sdcard/b\xC3\xA4" "000 \t name.md", 1, store, &err);
     CHECK("the least recently read file was dropped", d && err == RDOC_OK && page_now(d).T == 0 && page_now(d).chunk == base_of());
     rdoc_close(d);
@@ -479,17 +483,17 @@ static void store_tests(const char *dir){
     fputs("#diskos-reader-v1\nZZ\t1\t2\t3\t0\t0\t0\t1\n", f);
     for(int i = 0; i < 5000; i++) fputc('A', f);
     fputs("\n2F632E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t9\n", f);                  /* /c.md: ten fields */
-    fputs("2F642E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t-1\t0\n", f);       /* /d.md: a negative layout key */
+    fputs("2F642E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t11624\t3\n", f);    /* /d.md: eleven fields (never shipped) */
     fputs("2F662E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t1\t2\t3\n", f);   /* /f.md: twelve fields */
-    fputs("2F652E6D64\t10\t2\t3\t4\t5\t6\t7\t-1\t11624\t3\n", f); /* /e.md: eleven fields, no progress */
+    fputs("2F652E6D64\t10\t2\t3\t4\t5\t6\t7\t8\n", f);              /* /e.md: nine fields */
     fputs("2F612E6D64\t10\t2\t3\t4\t5\t6\t7\n2F622E6D64\t10\t2\t3\t4\t5\t6", f); fclose(f);
     d = open_mem("/y.md", 1, store, &err); rdoc_turn(d, 1); pump(d);
     CHECK("damaged position file: opens from the start", d && err == RDOC_OK);
     assert(rdoc_close(d) == 0);
     f = fopen(store, "r"); char buf[8192]; size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
-    CHECK("damaged position file: good lines kept (8 and 11 fields), bad dropped (10 and 12 fields, a negative key)", strstr(buf, "2F612E6D64\t10") &&
-          strstr(buf, "2F652E6D64\t10\t2\t3\t4\t5\t6\t7\t-1\t11624\t3\n") && !strstr(buf, "ZZ\t") &&
-          !strstr(buf, "2F632E6D64") && !strstr(buf, "2F642E6D64") && !strstr(buf, "2F662E6D64") && lines_in(store) == 4);
+    CHECK("damaged position file: good lines kept (8 and 9 fields), bad dropped (10, 11 and 12 fields)", strstr(buf, "2F612E6D64\t10") &&
+          strstr(buf, "2F652E6D64\t10\t2\t3\t4\t5\t6\t7\t8\n") && !strstr(buf, "ZZ\t") &&
+          !strstr(buf, "2F632E6D64") && !strstr(buf, "2F642E6D64") && !strstr(buf, "2F662E6D64") && lines_in(store) == 1 + 2 * 3);
     /* an unreadable file is never overwritten */
     if(geteuid() != 0){
         chmod(store, 0);
@@ -499,6 +503,185 @@ static void store_tests(const char *dir){
         f = fopen(store, "r"); n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
         CHECK("an unreadable position file is left alone (save reports it)", sr == RDOC_E_READ && cr == RDOC_E_READ && strstr(buf, "2F612E6D64") && !strstr(buf, "2F7A2E6D64"));
     } else puts("SKIP unreadable position file (running as root)");
+    unlink(store);
+}
+
+/* ---- 10: the position file as reader-5 reads and rewrites it (a trial build can be rolled back to reader-5) ---- */
+/* reader-5's reading and writing of the file: 0ac641cd ui/reader_store.c (unhex, num, parse, rstore_load, rstore_find,
+ * and the lines rstore_save writes), copied unchanged but for the names; rstore_put is the same code in both builds */
+static int r5_unhex(char *out, size_t cap, const char *s, size_t n){
+    if(n % 2 || n / 2 >= cap) return 0;
+    for(size_t i = 0; i < n; i += 2){
+        unsigned v = 0;
+        for(int j = 0; j < 2; j++){
+            char c = s[i + j]; v <<= 4;
+            if(c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+            else if(c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+            else if(c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+            else return 0;
+        }
+        out[i / 2] = (char)v;
+        if(!v) return 0;
+    }
+    out[n / 2] = 0;
+    return 1;
+}
+static int r5_num(const char *s, int64_t *v){
+    if(!*s) return 0;
+    char *end; errno = 0;
+    long long x = strtoll(s, &end, 10);
+    if(errno || *end) return 0;
+    *v = x; return 1;
+}
+static int r5_parse(char *line, rstore_ent_t *e){
+    char *f[9]; int k = 0; char *p = line;
+    while(k < 9){ f[k++] = p; char *t = strchr(p, '\t'); if(!t) break; *t = 0; p = t + 1; }
+    if((k != 8 && k != 9) || p != f[k - 1]) return 0;
+    int64_t st, dy, seq, pm = -1;
+    if(!r5_unhex(e->path, sizeof e->path, f[0], strlen(f[0])) || !r5_num(f[1], &e->size) || !r5_num(f[2], &e->mtime_s) ||
+       !r5_num(f[3], &e->mtime_ns) || !r5_num(f[4], &e->off) || !r5_num(f[5], &st) || !r5_num(f[6], &dy) || !r5_num(f[7], &seq)) return 0;
+    if(k == 9 && (!r5_num(f[8], &pm) || pm < 0 || pm > 1000)) return 0;
+    if(e->size < 0 || e->off < 0 || e->off > e->size || st < 0 || st > 0xFFFFFFFFLL || dy < 0 || dy > 0x7FFFFFFFLL ||
+       seq < 0 || seq > 0xFFFFFFFFLL) return 0;
+    e->state = (uint32_t)st; e->dy = (int32_t)dy; e->seq = (uint32_t)seq; e->permille = (int32_t)pm;
+    return 1;
+}
+static const rstore_ent_t *r5_find(const rstore_t *s, const char *path){
+    for(int i = 0; i < s->n; i++) if(!strcmp(s->e[i].path, path)) return &s->e[i];
+    return NULL;
+}
+static int r5_load(rstore_t *s, const char *file){
+    s->n = 0;
+    FILE *f = fopen(file, "r");
+    if(!f) return errno == ENOENT ? 0 : -1;
+    char line[RSTORE_PATH * 2 + 128];
+    int first = 1;
+    while(fgets(line, sizeof line, f)){
+        size_t n = strlen(line);
+        if(!n || line[n - 1] != '\n'){
+            int c; if(n == sizeof line - 1) while((c = fgetc(f)) != EOF && c != '\n'){}
+            first = 0; continue;
+        }
+        line[n - 1] = 0;
+        if(first){ first = 0; if(!strcmp(line, "#diskos-reader-v1")) continue; }
+        rstore_ent_t e;
+        if(s->n < RSTORE_MAX && r5_parse(line, &e) && !r5_find(s, e.path)) s->e[s->n++] = e;
+    }
+    int bad = ferror(f);
+    fclose(f);
+    if(bad){ s->n = 0; return -1; }
+    return 0;
+}
+static void r5_save(const rstore_t *s, const char *file){
+    FILE *f = fopen(file, "w"); assert(f);
+    int ok = fputs("#diskos-reader-v1\n", f) >= 0;
+    for(int i = 0; i < s->n && ok; i++){
+        const rstore_ent_t *e = &s->e[i];
+        for(const char *p = e->path; *p && ok; p++) if(fprintf(f, "%02X", (unsigned char)*p) < 0) ok = 0;
+        if(ok && fprintf(f, "\t%lld\t%lld\t%lld\t%lld\t%lu\t%ld\t%lu", (long long)e->size, (long long)e->mtime_s,
+                         (long long)e->mtime_ns, (long long)e->off, (unsigned long)e->state, (long)e->dy, (unsigned long)e->seq) < 0) ok = 0;
+        if(ok && (e->permille >= 0 && e->permille <= 1000 ? fprintf(f, "\t%ld\n", (long)e->permille) : fputs("\n", f)) < 0) ok = 0;
+    }
+    assert(ok && fclose(f) == 0);
+}
+/* the same entries, in the same order, with the same position (key and block aside) */
+static int same_ents(const rstore_t *a, const rstore_t *b){
+    if(a->n != b->n) return 0;
+    for(int i = 0; i < a->n; i++){
+        const rstore_ent_t *x = &a->e[i], *y = &b->e[i];
+        if(strcmp(x->path, y->path) || x->size != y->size || x->mtime_s != y->mtime_s || x->mtime_ns != y->mtime_ns || x->off != y->off ||
+           x->state != y->state || x->dy != y->dy || x->permille != y->permille || x->seq != y->seq) return 0;
+    }
+    return 1;
+}
+static void put_raw(FILE *f, const char *path, int64_t off, int dy, int seq, int pm){
+    char hex[256]; hex_path(hex, path);
+    fprintf(f, "%s\t1000\t1\t0\t%lld\t0\t%d\t%d", hex, (long long)off, dy, seq);
+    if(pm >= 0) fprintf(f, "\t%d", pm);
+    fputc('\n', f);
+}
+static void store_r5_tests(const char *dir, int pages){
+    char store[1024]; snprintf(store, sizeof store, "%s/diskos_reader.tsv", dir);
+    static rstore_t a, b, c;
+    int err;
+    /* a: a full file the new build wrote, every entry read by reader-5; the anchor lines count for nothing */
+    unlink(store);
+    for(int i = 0; i < RSTORE_MAX + 2; i++){
+        char key[64]; snprintf(key, sizeof key, "/sd/full%03d.md", i);
+        rdoc_t *d = open_mem(key, 1, store, &err); assert(d);
+        rdoc_turn(d, 1); pump(d);
+        assert(rdoc_close(d) == 0);
+    }
+    int ln = rstore_load(&a, store), keyed = 0;
+    for(int i = 0; i < a.n; i++) keyed += a.e[i].key == FV.key;
+    CHECK("a full position file (50 entries) is read whole by reader-5, the same as by this build", ln == 0 && a.n == RSTORE_MAX &&
+          r5_load(&b, store) == 0 && same_ents(&a, &b));
+    CHECK("... and this build reads every entry's layout key from its anchor line", keyed == RSTORE_MAX);
+    /* d: reader-5 rewrites the full file: it keeps every entry and drops the anchor lines; this build then reads all 50, keyless */
+    r5_save(&b, store);
+    ln = rstore_load(&c, store); keyed = 0;
+    for(int i = 0; i < c.n; i++) keyed += c.e[i].key != 0 || c.e[i].blk != 0;
+    CHECK("a full file rewritten by reader-5: this build reads all 50 entries, none with a layout key", ln == 0 && same_ents(&b, &c) && keyed == 0 &&
+          lines_in(store) == 1 + RSTORE_MAX);
+
+    /* b: new -> reader-5 reads a book and saves -> new: every entry kept; the book saved by the new build reopens at the top of
+     * its segment (as a reader-5 position), not at the saved row and not at the start */
+    unlink(store);
+    rdoc_t *d = open_mem("/sd/rt.md", 1, store, &err); assert(d);
+    for(int i = 0; i < pages / 3; i++){ if(rdoc_turn(d, 1) == RDOC_AT_EDGE) break; pump(d); }
+    const rstore_ent_t *e = NULL;
+    for(int i = 0; i < pages; i++){                           /* a page that starts below its segment's top */
+        assert(rdoc_save(d) == 0); assert(rstore_load(&a, store) == 0);
+        e = rstore_find(&a, "/sd/rt.md");
+        if(e && e->dy > 0 && e->off > (int64_t)base_of()) break;
+        e = NULL; if(rdoc_turn(d, 1) == RDOC_AT_EDGE) break; pump(d);
+    }
+    page_t want = page_now(d);
+    assert(rdoc_close(d) == 0 && e);
+    rstore_ent_t saved = *e;
+    d = open_mem("/sd/other.md", 1, store, &err); rdoc_turn(d, 1); pump(d); assert(rdoc_close(d) == 0);
+    FILE *f = fopen(store, "a"); assert(f); put_raw(f, "/sd/nopm.md", 0, 0, 0, -1); fclose(f);   /* an entry with no progress (8 fields) */
+    assert(rstore_load(&a, store) == 0 && a.n == 3);
+    assert(r5_load(&b, store) == 0);
+    int r5_all = same_ents(&a, &b);
+    rstore_ent_t read5; memset(&read5, 0, sizeof read5);                /* on reader-5: another book read */
+    snprintf(read5.path, sizeof read5.path, "/sd/r5.md"); read5.size = 1000; read5.mtime_s = 1; read5.off = 0; read5.dy = 30; read5.permille = 10;
+    rstore_put(&b, &read5);
+    r5_save(&b, store);
+    assert(rstore_load(&c, store) == 0);
+    keyed = 0;
+    for(int i = 0; i < c.n; i++) keyed += c.e[i].key != 0 || c.e[i].blk != 0;
+    const rstore_ent_t *back = rstore_find(&c, "/sd/rt.md");
+    d = open_mem("/sd/rt.md", 1, store, &err);
+    page_t got = d ? page_now(d) : want;
+    CHECK("new, then reader-5 reads and saves, then new: every entry kept (8 and 9 fields), none keyed", r5_all && b.n == 4 &&
+          same_ents(&b, &c) && keyed == 0 && back && back->off == saved.off && back->dy == saved.dy);
+    CHECK("... and the book saved by this build reopens at the top of its saved segment, as a reader-5 position", d && err == RDOC_OK &&
+          got.chunk == (off_t)saved.off && got.T == 0 && got.first >= 0 && got.first <= want.first);
+    if(d) rdoc_close(d);
+
+    /* c: an anchor line counts only right after the entry line it repeats */
+    f = fopen(store, "w"); assert(f);
+    fputs("#diskos-reader-v1\n#4010\t7\t", f); put_raw(f, "/a.md", 10, 1, 1, 5);         /* before any entry: ignored */
+    put_raw(f, "/a.md", 10, 1, 1, 5);  fputs("#4010\t2\t", f); put_raw(f, "/a.md", 10, 1, 1, 5);       /* a: valid */
+    put_raw(f, "/b.md", 20, 2, 2, 6);  fputs("#4010\t3\t", f); put_raw(f, "/a.md", 10, 1, 1, 5);       /* b: repeats a's line */
+    put_raw(f, "/c.md", 30, 3, 3, -1);                                                                 /* c: none */
+    put_raw(f, "/d.md", 40, 4, 4, 7);  fputs("#4010\t4\t", f); put_raw(f, "/d.md", 40, 4, 4, 7);       /* d: valid, then a second */
+    fputs("#999\t9\t", f); put_raw(f, "/d.md", 40, 4, 4, 7);
+    put_raw(f, "/e.md", 50, 5, 5, 8);  fputs("#x\t5\t", f); put_raw(f, "/e.md", 50, 5, 5, 8);          /* e: key not a number */
+    put_raw(f, "/f.md", 60, 6, 6, 9);  fputs("#4010\t-1\t", f); put_raw(f, "/f.md", 60, 6, 6, 9);      /* f: negative block */
+    put_raw(f, "/g.md", 70, 7, 7, 10); fputs("#4010\t6\t", f); put_raw(f, "/g.md", 70, 7, 8, 10);      /* g: another seq */
+    put_raw(f, "/a.md", 80, 8, 9, 11); fputs("#4010\t8\t", f); put_raw(f, "/a.md", 80, 8, 9, 11);      /* a again: dropped, so is its anchor */
+    put_raw(f, "/h.md", 90, 9, 10, 12); fputs("#4010\t9\n", f);                                        /* h: anchor without the line */
+    put_raw(f, "/i.md", 95, 9, 11, -1); fputs("#4010\t5\t", f); put_raw(f, "/i.md", 95, 9, 11, -1);    /* i: valid, 8 fields */
+    fclose(f);
+    assert(rstore_load(&a, store) == 0 && r5_load(&b, store) == 0);
+    const char *keyless[] = { "/b.md", "/c.md", "/e.md", "/f.md", "/g.md", "/h.md" };
+    int ok = a.n == 9 && same_ents(&a, &b);
+    for(int i = 0; i < 6; i++){ const rstore_ent_t *x = rstore_find(&a, keyless[i]); ok = ok && x && x->key == 0 && x->blk == 0; }
+    const rstore_ent_t *xa = rstore_find(&a, "/a.md"), *xd = rstore_find(&a, "/d.md"), *xi = rstore_find(&a, "/i.md");
+    CHECK("anchor lines: a valid one is read; one before every entry, for another entry, a second one, malformed, or not repeating the line is ignored",
+          ok && xa && xa->off == 10 && xa->key == 4010 && xa->blk == 2 && xd && xd->key == 4010 && xd->blk == 4 && xi && xi->key == 4010 && xi->blk == 5);
     unlink(store);
 }
 
@@ -640,6 +823,7 @@ int main(void){
     idle_tests(store, pages);
     shelf_tests(store, pages);
     store_tests(dir);
+    store_r5_tests(dir, pages);
     block_tests(store);
     hostile_tests();
     free(M.p);

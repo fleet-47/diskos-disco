@@ -6,7 +6,10 @@
  * screen gives it the page area, turns its pages from two tap zones (the left 35% Previous, the rest Next) and shows its
  * progress under the text. While a page is shown the header is hidden (Back is the edge swipe) and the list's rows are
  * dropped, so nothing animates behind the page; they are built again when it closes. The Reader opens straight into the
- * book read last, and stays in the folder it was in. */
+ * book read last, and stays in the folder it was in.
+ *
+ * The first two rows of every folder set the Reader's text size and page colour (a tap cycles each; the next file opened
+ * uses them). An open file sits on a solid black or white page that covers the whole screen. */
 #include "screens.h"
 #include "theme.h"
 #include "theme_kit.h"
@@ -16,6 +19,7 @@
 #include "crashlog.h"
 #include "reader_doc.h"
 #include "onboarding.h"
+#include "reader_look.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +58,7 @@ static char        g_dir[RD_MAXPATH];
 static rd_entry_t *g_ent;
 static int         g_nent, g_ent_cap;
 static lv_obj_t   *g_root, *g_title, *g_list, *g_doc, *g_pct, *g_zone[2];
+static lv_obj_t   *g_page;                     /* the page: opaque, the whole screen, while a file is open */
 #define RD_HDR_MAX     16
 static lv_obj_t   *g_hdr[RD_HDR_MAX];          /* the header's objects, taken when it is built (themes may reorder */
 static int         g_nhdr;                     /* the root's children later: Braun's grille and panel go first) */
@@ -136,7 +141,40 @@ static void empty_label(const char *msg){
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
 }
 static void row_cb(lv_event_t *e);
+#define RD_NSET 2                               /* the Reader's own settings: the first rows of every folder */
+static void set_detail(char *out, size_t cap, int which){
+    if(which == 0) snprintf(out, cap, "%d px", rlook_px()); else snprintf(out, cap, "%s", rlook_white() ? "White" : "Black");
+}
+static void set_cb(lv_event_t *e){                             /* a tap: the next value, saved; the next file opens with it */
+    int which = (int)(intptr_t)lv_event_get_user_data(e);
+    if(which == 0) rlook_next_px(); else rlook_toggle_page();
+    char b[16]; set_detail(b, sizeof b, which);
+    lv_label_set_text(lv_obj_get_child(lv_event_get_current_target_obj(e), 2), b);
+}
+static void add_set_row(int which){
+    lv_obj_t *r = lv_button_create(g_list);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, RD_ROW_W, RD_ROW_H);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_USER_1);
+    lv_obj_set_style_radius(r, TH_R_ROW, 0);
+    lv_obj_set_style_bg_color(r, TC(SURFACE), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_ext_click_area(r, 2);
+    ui_on(r, set_cb, LV_EVENT_CLICKED, (void *)(intptr_t)which, which ? "reader.page" : "reader.size", UI_CORE);
+    lv_obj_t *ic = lv_label_create(r);                         /* child 0 */
+    lv_label_set_text(ic, LV_SYMBOL_SETTINGS); lv_obj_set_pos(ic, 12, 17);
+    lv_obj_set_style_text_font(ic, TF(UI_16), 0); lv_obj_set_style_text_color(ic, TC(TEXT_DISABLED), 0);
+    lv_obj_t *nm = lv_label_create(r);                         /* child 1 */
+    lv_label_set_text(nm, which ? "Page" : "Text size"); lv_obj_set_pos(nm, 40, 6);
+    lv_obj_set_style_text_font(nm, ui_font_user(18), 0); lv_obj_set_style_text_color(nm, TC(TEXT_PRIMARY), 0);
+    lv_obj_t *dt = lv_label_create(r);                         /* child 2: the value */
+    char b[16]; set_detail(b, sizeof b, which); lv_label_set_text(dt, b); lv_obj_set_pos(dt, 40, 30);
+    lv_obj_set_style_text_font(dt, TH_F_DETAIL, 0); lv_obj_set_style_text_color(dt, TC(TEXT_SECONDARY), 0);
+    theme_list_row(r);
+}
 static void add_row(int i){
+    if(i < RD_NSET){ add_set_row(i); return; } i -= RD_NSET;
     rd_entry_t *en = &g_ent[i];
     lv_obj_t *r = lv_button_create(g_list);
     lv_obj_remove_style_all(r);
@@ -186,9 +224,10 @@ static void add_row(int i){
 }
 static void list_fill_cb(lv_timer_t *t){
     (void)t;
-    int end = g_fill_i + 40; if(end > g_nent) end = g_nent;
+    int total = g_nent + RD_NSET;
+    int end = g_fill_i + 40; if(end > total) end = total;
     for(; g_fill_i < end; g_fill_i++) add_row(g_fill_i);
-    if(g_fill_i >= g_nent){ fill_stop(); lv_obj_update_layout(g_list); curvelist_update(&g_cl); }
+    if(g_fill_i >= total){ fill_stop(); lv_obj_update_layout(g_list); curvelist_update(&g_cl); }
 }
 static int32_t g_list_sy;                       /* the list's scroll position while a file is open */
 static char    g_rows_dir[RD_MAXPATH];          /* the folder whose rows the list holds */
@@ -200,25 +239,24 @@ static void list_rebuild(void){
     vlist_end(&g_vl);
     lv_obj_clean(g_list);
     if(g_nent == 0){
+        const char *msg = "No books here";
         int lease = sd_io_begin();
         DIR *probe = lease ? opendir(g_dir) : NULL;
-        if(!probe){
-            if(lease) sd_io_end();
-            empty_label(strcmp(g_dir, RD_ROOT) == 0 ? "No SD card" : "Can't open folder");
-            return;
-        }
-        closedir(probe);
-        sd_io_end();
-        empty_label("No books here");
+        if(probe) closedir(probe); else msg = strcmp(g_dir, RD_ROOT) == 0 ? "No SD card" : "Can't open folder";
+        if(lease) sd_io_end();
+        for(int k = 0; k < RD_NSET; k++) add_row(k);
+        empty_label(msg);
+        lv_obj_update_layout(g_list); curvelist_update(&g_cl);
         return;
     }
+    int total = g_nent + RD_NSET;
     lv_obj_scroll_to_y(g_list, 0, LV_ANIM_OFF);
-    if(g_nent >= VLIST_MIN){ vlist_begin(&g_vl, g_list, g_nent, RD_ROW_H, 4, 0, 272, add_row); curvelist_update(&g_cl); return; }
+    if(total >= VLIST_MIN){ vlist_begin(&g_vl, g_list, total, RD_ROW_H, 4, 0, 272, add_row); curvelist_update(&g_cl); return; }
     g_fill_i = 0;
-    int first = g_nent < 20 || g_list_sy > 0 ? g_nent : 20;   /* returning to a scrolled list: every row at once */
+    int first = total < 20 || g_list_sy > 0 ? total : 20;   /* returning to a scrolled list: every row at once */
     for(; g_fill_i < first; g_fill_i++) add_row(g_fill_i);
     lv_obj_update_layout(g_list); curvelist_update(&g_cl);
-    if(g_fill_i < g_nent) g_fill = lv_timer_create(list_fill_cb, RD_TICK_MS, NULL);
+    if(g_fill_i < total) g_fill = lv_timer_create(list_fill_cb, RD_TICK_MS, NULL);
 }
 static void list_scroll_cb(lv_event_t *e){ (void)e; vlist_follow(&g_vl); }
 static int list_ascend(void){
@@ -292,6 +330,7 @@ static void doc_close(int save){
     if(r && save) ui_toast("Couldn't save reading position");
 }
 static void list_show(void){
+    lv_obj_add_flag(g_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(g_doc, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
     header_show(1);
     lv_obj_add_flag(g_zone[0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(g_zone[1], LV_OBJ_FLAG_HIDDEN);
@@ -327,6 +366,8 @@ static int doc_open(const char *name){
     list_drop();
     header_show(0);
     lv_label_set_text(g_pct, "");
+    lv_obj_set_style_bg_color(g_page, rlook_paper(), 0); lv_obj_set_style_text_color(g_pct, rlook_ink(RLOOK_SOFT), 0);
+    lv_obj_remove_flag(g_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(g_doc, LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(g_zone[0], LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(g_zone[1], LV_OBJ_FLAG_HIDDEN);
     char shown[RD_NAMELEN]; book_name(shown, sizeof shown, name);
@@ -399,6 +440,13 @@ void reader_create(lv_obj_t *root){
     lv_obj_add_flag(g_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
     lv_obj_add_event_cb(g_list, list_scroll_cb, LV_EVENT_SCROLL, NULL);
     curvelist_attach(&g_cl, g_list, root, RD_ROW_W);
+    g_page = lv_obj_create(root);                              /* the page: covers the theme's backdrop while a file is open */
+    lv_obj_remove_style_all(g_page);
+    lv_obj_set_pos(g_page, 0, 0); lv_obj_set_size(g_page, 360, 360);
+    lv_obj_remove_flag(g_page, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(g_page, LV_OPA_COVER, 0);
+    kit_bare(g_page);
+    lv_obj_add_flag(g_page, LV_OBJ_FLAG_HIDDEN);
     g_pct = lv_label_create(root);                             /* the progress, in the band under the text */
     lv_label_set_text(g_pct, "");
     lv_obj_set_style_text_font(g_pct, TF(UI_14), 0); lv_obj_set_style_text_color(g_pct, TC(TEXT_SECONDARY), 0);
@@ -463,3 +511,4 @@ void reader_test_open(const char *name){ doc_open(name); }
 int  reader_test_turn(int dir){ return turn(dir); }
 int  reader_test_open_doc(void){ return g_rd != NULL; }
 lv_obj_t *reader_test_progress_label(void){ return g_pct; }
+lv_obj_t *reader_test_page(void){ return g_page; }

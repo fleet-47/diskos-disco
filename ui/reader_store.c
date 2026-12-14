@@ -34,18 +34,21 @@ static int num(const char *s, int64_t *v){
     if(errno || *end) return 0;
     *v = x; return 1;
 }
-/* one line: hexpath size mtime_s mtime_ns off state dy seq [permille], tab separated (permille: added later, optional) */
+/* one line: hexpath size mtime_s mtime_ns off state dy seq [permille [key blk]], tab separated (permille added
+ * in reader-5, key and blk later: 8, 9 or 11 fields) */
 static int parse(char *line, rstore_ent_t *e){
-    char *f[9]; int k = 0; char *p = line;
-    while(k < 9){ f[k++] = p; char *t = strchr(p, '\t'); if(!t) break; *t = 0; p = t + 1; }
-    if((k != 8 && k != 9) || p != f[k - 1]) return 0;              /* p moved on: a tab followed the last field kept */
-    int64_t st, dy, seq, pm = -1;
+    char *f[11]; int k = 0; char *p = line;
+    while(k < 11){ f[k++] = p; char *t = strchr(p, '\t'); if(!t) break; *t = 0; p = t + 1; }
+    if((k != 8 && k != 9 && k != 11) || p != f[k - 1]) return 0;              /* p moved on: a tab followed the last field kept */
+    int64_t st, dy, seq, pm = -1, key = 0, blk = 0;
     if(!unhex(e->path, sizeof e->path, f[0], strlen(f[0])) || !num(f[1], &e->size) || !num(f[2], &e->mtime_s) ||
        !num(f[3], &e->mtime_ns) || !num(f[4], &e->off) || !num(f[5], &st) || !num(f[6], &dy) || !num(f[7], &seq)) return 0;
-    if(k == 9 && (!num(f[8], &pm) || pm < 0 || pm > 1000)) return 0;
+    if(k >= 9 && (!num(f[8], &pm) || pm < (k == 9 ? 0 : -1) || pm > 1000)) return 0;
+    if(k == 11 && (!num(f[9], &key) || !num(f[10], &blk) || key < 0 || key > 0x7FFFFFFFLL || blk < 0 || blk > 0x7FFFFFFFLL)) return 0;
     if(e->size < 0 || e->off < 0 || e->off > e->size || st < 0 || st > 0xFFFFFFFFLL || dy < 0 || dy > 0x7FFFFFFFLL ||
        seq < 0 || seq > 0xFFFFFFFFLL) return 0;
     e->state = (uint32_t)st; e->dy = (int32_t)dy; e->seq = (uint32_t)seq; e->permille = (int32_t)pm;
+    e->key = (int32_t)key; e->blk = (int32_t)blk;
     return 1;
 }
 int rstore_load(rstore_t *s, const char *file){
@@ -98,7 +101,7 @@ int rstore_save(const rstore_t *s, const char *file){
         for(const char *p = e->path; *p && ok; p++) if(fprintf(f, "%02X", (unsigned char)*p) < 0) ok = 0;
         if(ok && fprintf(f, "\t%lld\t%lld\t%lld\t%lld\t%lu\t%ld\t%lu", (long long)e->size, (long long)e->mtime_s,
                          (long long)e->mtime_ns, (long long)e->off, (unsigned long)e->state, (long)e->dy, (unsigned long)e->seq) < 0) ok = 0;
-        if(ok && (e->permille >= 0 && e->permille <= 1000 ? fprintf(f, "\t%ld\n", (long)e->permille) : fputs("\n", f)) < 0) ok = 0;
+        if(ok && fprintf(f, "\t%ld\t%ld\t%ld\n", (long)(e->permille >= 0 && e->permille <= 1000 ? e->permille : -1), (long)e->key, (long)e->blk) < 0) ok = 0;
     }
     if(ferror(f) || fflush(f) != 0) ok = 0;
     if(ok && fsync(fd) != 0) ok = 0;

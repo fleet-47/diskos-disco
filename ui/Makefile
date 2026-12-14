@@ -38,6 +38,8 @@ APP_SRCS += $(APP)/volume_overlay.c
 # Reader (reader.c; its document reader_doc.c, laid out by reader_view.c) with lv_markdown and its md4c (MIT, vendor/lv_markdown/README.md, patched for LVGL 9.2.2)
 APP_SRCS += $(APP)/reader.c $(APP)/reader_doc.c $(APP)/reader_view.c $(APP)/reader_scan.c $(APP)/reader_store.c $(APP)/vendor/lv_markdown/src/lv_markdown.c \
   $(APP)/vendor/lv_markdown/src/lv_markdown_style.c $(APP)/vendor/lv_markdown/deps/md4c/md4c.c
+# The Reader's faces (tools/gen_reader_fonts.py)
+APP_SRCS += $(APP)/font_reader_14.c $(APP)/font_reader_16.c $(APP)/font_reader_18.c $(APP)/font_reader_20.c $(APP)/font_reader_22.c $(APP)/font_reader_24.c $(APP)/font_reader_26.c $(APP)/font_reader_28.c
 $(APP)/reader_view.o $(APP)/vendor/lv_markdown/src/lv_markdown.o $(APP)/vendor/lv_markdown/src/lv_markdown_style.o $(APP)/vendor/lv_markdown/deps/md4c/md4c.o: \
   CFLAGS += -I$(APP)/lvgl -I$(APP)/vendor/lv_markdown/src -I$(APP)/vendor/lv_markdown/deps/md4c
 APP_SRCS += $(APP)/discshelf/ui.c $(APP)/discshelf/landing.c $(APP)/discshelf/style.c $(APP)/discshelf/setup.c $(APP)/discshelf/lifecycle.c $(APP)/discshelf/engine.c $(APP)/discshelf/net.c $(APP)/discshelf/json.c $(APP)/discshelf/connection.c $(APP)/discshelf/smb.c $(APP)/discshelf/smb_publish.c

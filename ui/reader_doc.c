@@ -18,7 +18,9 @@
  * Previous from a chunk's entry page goes back through the seams remembered in ring[] to the page that was shown before
  * it. Without a remembered seam (after a resume, or past the ring) the rows above the entry are shown first, then the
  * chunk that ends where this one starts is searched for from the nearest checkpoint, a slice per step (only now: no
- * background scan), and shown from its bottom. */
+ * background scan), and shown from its bottom.
+ *
+ * Positions. A saved page is the segment holding its top, the top's pixel offset in that segment, the block of that segment it is in and the layout key. Reopened under the same key it is the same row; under another key (another font size) or from a position saved by reader-5 (no key) it is the top of that block (reader-5: of the segment), so no text is skipped. */
 #include "reader_doc_int.h"
 #include "reader_store.h"
 #include <errno.h>
@@ -38,9 +40,9 @@
 #endif
 #define RD_NOROOM 100               /* seam(): the next chunk has no cut after the current one within the budget */
 
-enum { LAND_TOP, LAND_ENTRY, LAND_AT, LAND_BOTTOM };
+enum { LAND_TOP, LAND_ENTRY, LAND_AT, LAND_BOTTOM, LAND_SAVED };
 enum { ST_IDLE, ST_LOAD, ST_FIND };
-typedef struct { int valid; int64_t off; uint32_t st; int32_t dy; int pm; } rpos_t;   /* a page, as the store keeps it */
+typedef struct { int valid; int64_t off; uint32_t st; int32_t dy, blk; int pm; } rpos_t;   /* a page, as the store keeps it */
 typedef struct {
     rs_pos_t start, end; int32_t entry, top; int full;   /* the chunk and page to go back to */
     off_t to_off; int32_t to_entry;                       /* the chunk and entry it led to */
@@ -55,8 +57,9 @@ struct rdoc {
     int32_t entry, eff_end; int full, unstable;
     int32_t tops[RD_TOPS]; int ntops, cur; int32_t shown_h;
     int state, seg_i, land, land_full, seam_pending; int32_t land_y, land_entry;
+    int land_blk, land_exact;
     seam_t ring[RD_SEAMS]; int nring;
-    int saved; int64_t s_off; uint32_t s_st; int32_t s_dy;
+    int saved; int64_t s_off; uint32_t s_st; int32_t s_dy, s_blk, s_key;
     rpos_t pend;                            /* while a chunk loads: the page that was on screen before it */
     int dead;
     rstore_t sb;
@@ -75,6 +78,12 @@ static int seg_of(const rdoc_t *d, int32_t y){
     int i = 0;
     for(int k = 0; k < d->lay.nseg; k++){ if(d->lay.seg_top[k] <= y) i = k; else break; }
     return i;
+}
+/* the block of segment i holding y: its number within the segment (0 when the segment has no blocks) */
+static int blk_of(const rdoc_t *d, int i, int32_t y){
+    int a = d->lay.seg_blk[i], b = d->lay.seg_blk[i + 1], k = 0;
+    for(int j = a; j < b; j++){ if(d->lay.blk_top[j] <= y) k = j - a; else break; }
+    return k;
 }
 /* the end of the page from T: the top of the first row that does not fit whole, or eff_end when all rows up to it fit */
 static int32_t fit_down(const rdoc_t *d, int32_t T){
@@ -137,6 +146,7 @@ static int shown_pos(const rdoc_t *d, rpos_t *p){
     p->off = (int64_t)(d->pg.start.off + d->pg.seg[i].off);
     p->st = rs_state_pack(d->pg.seg[i].st);
     p->dy = T - d->lay.seg_top[i];
+    p->blk = blk_of(d, i, T);
     p->pm = rdoc_permille(d);
     p->valid = 1;
     return 1;
@@ -166,6 +176,13 @@ static void land(rdoc_t *d){
     int32_t T = 0, s0 = L->nseg > 0 ? L->seg_top[0] : 0;
     switch(d->land){
     case LAND_ENTRY: T = snap(d, s0 + d->land_y, s0); d->entry = T; break;
+    case LAND_SAVED:
+        if(d->land_exact) T = snap(d, s0 + d->land_y, s0);   /* the layout it was saved in: the same row */
+        else {                                               /* another layout: the top of the block the page began in */
+            int a = L->nseg > 0 ? L->seg_blk[0] : 0, b = L->nseg > 0 ? L->seg_blk[1] : 0;
+            T = d->land_blk >= 0 && a + d->land_blk < b ? L->blk_top[a + d->land_blk] : s0;
+        }
+        d->entry = T; break;
     case LAND_AT:    T = d->land_y; d->entry = d->land_entry; break;
     default:         T = 0; d->entry = 0; break;
     }
@@ -351,8 +368,8 @@ int rdoc_save(rdoc_t *d){
     if(!d || !d->has_store || d->dead) return 0;
     rpos_t p;
     if(!shown_pos(d, &p)){ if(!d->pend.valid) return 0; p = d->pend; }   /* loading: the page shown before the load */
-    int64_t off = p.off; uint32_t st = p.st; int32_t dy = p.dy;
-    if(d->saved && off == d->s_off && st == d->s_st && dy == d->s_dy){   /* unchanged: written only to become the last read */
+    int64_t off = p.off; uint32_t st = p.st; int32_t dy = p.dy, blk = p.blk, key = d->v->key;
+    if(d->saved && off == d->s_off && st == d->s_st && dy == d->s_dy && blk == d->s_blk && key == d->s_key){   /* unchanged: written only to become the last read */
         char last[RSTORE_PATH];
         if(rdoc_last_read_in(d->store, last, sizeof last, NULL) && !strcmp(last, d->key)) return 0;
     }
@@ -360,11 +377,11 @@ int rdoc_save(rdoc_t *d){
     rstore_ent_t e; memset(&e, 0, sizeof e);
     snprintf(e.path, sizeof e.path, "%s", d->key);
     e.size = d->src.size; e.mtime_s = d->src.mtime_s; e.mtime_ns = d->src.mtime_ns;
-    e.off = off; e.state = st; e.dy = dy; e.permille = p.pm;
+    e.off = off; e.state = st; e.dy = dy; e.permille = p.pm; e.key = key; e.blk = blk;
     rstore_put(&d->sb, &e);
     g_cache_ok = 0;                                          /* the cached copy is out of date from here */
     if(rstore_save(&d->sb, d->store) != 0) return RDOC_E_READ;
-    d->saved = 1; d->s_off = off; d->s_st = st; d->s_dy = dy;
+    d->saved = 1; d->s_off = off; d->s_st = st; d->s_dy = dy; d->s_blk = blk; d->s_key = key;
     return 0;
 }
 
@@ -380,23 +397,25 @@ rdoc_t *rdoc_open_with(const rdoc_src_t *src, const rdoc_view_t *view, void *vct
     if(d->has_store) snprintf(d->store, sizeof d->store, "%s", store_file);
     int r = rs_doc_init(&d->rs, src->size, src->read, src->ctx);
     if(r){ *err = map(d, r); free(d); return NULL; }
-    rs_pos_t start = rs_doc_start(&d->rs); int32_t dy = 0; int res = RDOC_OK;
+    rs_pos_t start = rs_doc_start(&d->rs); int32_t dy = 0, blk = 0; int exact = 1, res = RDOC_OK;
     if(d->has_store && rstore_load(&d->sb, d->store) == 0){
         const rstore_ent_t *e = rstore_find(&d->sb, d->key);
         if(e){
             if(rstore_match(e, src->size, src->mtime_s, src->mtime_ns) && e->off >= d->rs.base && e->off <= src->size && e->dy >= 0){
                 start.off = (off_t)e->off; start.st = rs_state_unpack(e->state); dy = e->dy;
                 d->saved = 1; d->s_off = e->off; d->s_st = e->state; d->s_dy = e->dy;
+                blk = e->blk; exact = e->key == view->key; d->s_blk = e->blk; d->s_key = e->key;
             } else res = RDOC_RESTARTED;
         }
     }
     r = rs_page_at(&d->rs, start, start.off, &d->nx);
     if(r && r != RS_E_READ && start.off != d->rs.base){              /* a saved place this file cannot be cut at */
-        start = rs_doc_start(&d->rs); dy = 0; d->saved = 0;
+        start = rs_doc_start(&d->rs); dy = 0; blk = 0; exact = 1; d->saved = 0;
         r = rs_page_at(&d->rs, start, start.off, &d->nx);
     }
     if(r){ *err = map(d, r); rs_doc_free(&d->rs); free(d); return NULL; }
-    begin_load(d, LAND_ENTRY, dy, 0, 0);
+    d->land_blk = blk; d->land_exact = exact;
+    begin_load(d, LAND_SAVED, dy, 0, 0);
     *err = res;
     return d;
 }

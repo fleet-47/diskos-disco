@@ -19,6 +19,9 @@ typedef struct {
     int32_t height;                       /* the laid-out height */
     const int32_t *seg_top, *seg_bot;     /* each appended segment's box (view-owned) */
     int nseg;
+    const int32_t *blk_top;               /* every block's top, top to bottom (view-owned). A block is one child of a segment's
+                                           * widget: a paragraph, heading, list item, block quote, code block or rule */
+    const int *seg_blk;                   /* nseg + 1 entries: segment i's blocks are blk_top[seg_blk[i]] up to blk_top[seg_blk[i + 1] - 1] */
 } rdoc_layout_t;
 
 typedef struct {
@@ -31,6 +34,9 @@ typedef struct {
     void (*show)(void *v, int32_t top, int32_t h);          /* the window shows [top, top + h) of the rows */
     void (*steps)(void *v, int on);                         /* call rdoc_step about every 16 ms while on */
     void (*destroy)(void *v);                               /* rdoc_close: free the view */
+    int32_t key;   /* the layout: two views with the same key lay every segment out to the same rows. Saved with each
+                    * position; a position saved under another key reopens at the top of its block. Never 0 (0 marks a
+                    * position saved before keys existed). */
 } rdoc_view_t;
 
 /* read: n bytes at off, or a negative RDOC_E_* */

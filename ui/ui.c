@@ -6119,6 +6119,12 @@ const lv_font_t *ui_font_user(int size) {
         return size >= 24 ? TF(UI_24) : size >= 22 ? TF(UI_22) : theme_font((theme_font_role_t)(THEME_FONT_USER_14+(size >= 20 ? 3 : size >= 18 ? 2 : size >= 16 ? 1 : 0)));
     return ui_font_cjk(size);
 }
+/* The international link of the user-text chains (Greek, Cyrillic, Vietnamese, Thai, CJK, Korean) for a face that carries
+ * Latin itself (the Reader's): px 14, 16, 18; 20 and above take 20 */
+const lv_font_t *ui_font_intl(int px){
+    ui_fonts_init();
+    return px >= 20 ? &s_intl20 : px >= 18 ? &s_intl18 : px >= 16 ? &s_intl16 : &s_intl14;
+}
 void ui_create(lv_obj_t *root)
 {
     if (th_ringlike()) lv_obj_add_flag(root, LV_OBJ_FLAG_USER_2);

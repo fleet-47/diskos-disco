@@ -26,6 +26,7 @@ lv_obj_t *quicksettings_test_button(int slot);
 #include "theme_kit.h"
 #include "fork_theme.h"
 #include "config.h"
+#include "reader_look.h"
 #include "ota.h"
 #include "system.h"
 #include "sdio.h"
@@ -411,15 +412,38 @@ static void nav_wait(int ms) {
  * folder; L the landing page; O the landing page's Open. READER_HINT: first-use hints reset and on, so the tap-zone
  * hint can show. After every page turn: wait for the page, print where it is, and check it against LVGL
  * (reader_view_check: no line cut, the page box and the progress label inside the circle). */
+/* READER_FONTS: every code point Disco's Montserrat 14 holds in 0x20-0x24F, and the typographic punctuation, is drawn by
+ * the Reader face itself at every size it uses (no fallback to another face) */
+static int rv_glyph(const lv_font_t *f, uint32_t cp){ lv_font_glyph_dsc_t g; memset(&g, 0, sizeof g);
+    return lv_font_get_glyph_dsc(f, &g, cp, 0) && !g.is_placeholder && g.resolved_font == f; }
+static int reader_fonts_check(void){
+    static const uint32_t P[] = { 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x2212 };
+    int bad = 0, n = 0;
+    for(int px = 14; px <= 28; px += 2){
+        const lv_font_t *f = rlook_font(px);
+        for(uint32_t cp = 0x20; cp <= 0x24F; cp++){
+            if(!rv_glyph(&lv_font_montserrat_14, cp)) continue;
+            n++; if(!rv_glyph(f, cp)){ if(!bad) printf("READER FONTS U+%04X not in the %d px face\n", (unsigned)cp, px); bad++; }
+        }
+        for(unsigned i = 0; i < sizeof P / sizeof *P; i++){ n++; if(!rv_glyph(f, P[i])){ if(!bad) printf("READER FONTS U+%04X not in the %d px face\n", (unsigned)P[i], px); bad++; } }
+    }
+    printf("READER FONTS %s (%d glyph checks, %d missing)\n", bad ? "FAILED" : "OK", n, bad);
+    return bad;
+}
+lv_obj_t *reader_test_page(void);
+static int rv_page_ok(void){ lv_obj_t *p = reader_test_page(); lv_area_t a; lv_obj_update_layout(p); lv_obj_get_coords(p, &a);
+    return !lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN) && a.x1 == 0 && a.y1 == 0 && a.x2 == 359 && a.y2 == 359 && lv_obj_get_style_bg_opa(p, 0) == LV_OPA_COVER; }
 static void review_reader(void){
     void reader_test_open(const char*); int reader_test_turn(int); int reader_view_where(long long*,int*);
     int reader_view_check(char*,size_t,int32_t*,int*,lv_obj_t*); lv_obj_t *reader_test_progress_label(void); int reader_test_open_doc(void);
     char msg[320]; int32_t pitch; int lines, bad = 0, turns = 0;
     long long ch = -1; int top = -1;
     if(getenv("READER_HINT")){ assert(onboarding_reset()==0); onboarding_start(); }
+    if(getenv("READER_FONTS")) bad += reader_fonts_check();
 #define RV_SETTLE() do{ for(int k_ = 0; k_ < 20000 && reader_view_where(&ch, &top); k_++) nav_wait(20); nav_wait(20); }while(0)
 #define RV_CHECK(what) do{ if(reader_test_open_doc()){ bad += reader_view_check(msg, sizeof msg, &pitch, &lines, reader_test_progress_label()) != 0; \
-        printf("READER %s chunk=%lld top=%d pitch=%d lines=%d label=%s check=%s\n", what, ch, top, pitch, lines, lv_label_get_text(reader_test_progress_label()), msg); } }while(0)
+        printf("READER %s chunk=%lld top=%d pitch=%d lines=%d label=%s check=%s\n", what, ch, top, pitch, lines, lv_label_get_text(reader_test_progress_label()), msg); \
+        if(!rv_page_ok()){ bad++; printf("READER page not opaque or not the whole screen\n"); } } }while(0)
     if(getenv("READER_FILE")){ reader_test_open(getenv("READER_FILE")); RV_SETTLE(); nav_wait(100); RV_CHECK("open"); }
     const char *t = getenv("READER_TURNS");
     for(; t && *t; ){
@@ -3629,7 +3653,12 @@ int main(int argc, char **argv) {
             screen_show(scr);
             settings_open_disco();
         }
-        else if(!strcmp(page,"reader")){reader_open();scr=SCR_READER;}   /* READER_FILE: a .md in /tmp/sdcard; READER_TURNS: then turn pages */
+        else if (!strcmp(page, "reader")) {
+            if (getenv("READER_PX")) cfg_set_int(RLOOK_CFG_PX, atoi(getenv("READER_PX")));
+            if (getenv("READER_PAGE")) cfg_set_int(RLOOK_CFG_PAGE, atoi(getenv("READER_PAGE")));
+            reader_open();
+            scr = SCR_READER;
+        }   /* READER_FILE: a .md in /tmp/sdcard; READER_TURNS: then turn pages */
         else if (!strncmp(page, "scr", 3)) {
             scr = atoi(page+3);
         }

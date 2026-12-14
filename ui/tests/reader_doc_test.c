@@ -4,7 +4,7 @@
  *   READER_BOOK=<a real converted book (.md)>   READER_SPEC=<folder of CommonMark spec examples, NNN.md>
  *   READER_STORE_DIR=<an empty scratch folder>  READER_DOC2=<optional second document>
  * The fake view lays each segment out from the file's own bytes: every non-blank source line is a row, wrapped every
- * FV_WRAP bytes, a heading line twice as tall; so a shown row is a byte range of the file and the tests can check that
+ * fv_wrap bytes, a heading line twice as tall; so a shown row is a byte range of the file and the tests can check that
  * the pages, read in either direction, show every non-blank byte exactly once and never a row in part.
  * Checks: 1 the segment texts the view is given render, joined, as the whole file (md4c events; not with the small
  *   budgets, whose forced cuts change rendering by design); 2 Next to the end shows every row once, no row cut, no short
@@ -16,7 +16,8 @@
  *   without opening it (unread, started, finished), a saved page kept when the page height changes, and a save during a
  *   chunk load keeping the page that was on screen; 8 hostile files: a long spaceless line of multi-byte characters
  *   (every cut on a character boundary), NUL bytes (none reaches the renderer), thousands of tiny lines (no chunk over
- *   the line cap, searched chunks included).
+ *   the line cap, searched chunks included); 9 a saved page reopened under another layout (narrower, wider or taller
+ *   rows, or a position saved by reader-5 with no layout key) starts at the top of the block that held its first line.
  * Built twice: with the shipping budgets, and with small ones (READER_SMALL) so seams, forced cuts, ring overflow and
  * searches happen all the time. */
 #include "../reader_doc_int.h"
@@ -33,12 +34,11 @@
 #ifndef RD_SEAMS
 #define RD_SEAMS 16                 /* as reader_doc.c; for the budget line only */
 #endif
-#define FV_WRAP 40
-#define FV_ROW 10
 #define FV_GAP 2
 #define FV_SEG 6
 #define FV_ROOM 125
 
+static int fv_wrap = 40, fv_rowh = 10;   /* the fake view's layout: bytes per row, row height */
 static int fails;
 #define CHECK(name, cond) do{ int ok_ = (cond); printf("%s %s\n", ok_ ? "PASS" : "FAIL", name); if(!ok_) fails++; }while(0)
 
@@ -65,6 +65,7 @@ static struct {
     int32_t y, seg_top[RDOC_SEGS], seg_bot[RDOC_SEGS]; int nseg;
     int steps; int32_t T, h; int shown;
     struct rec { off_t src; uint32_t len; char *txt; size_t n; } *rec; int nrec, crec;   /* segment texts given */
+    int32_t *bt; off_t *bs; int nblk, cblk; int sb[RDOC_SEGS + 1];   /* blocks: top, first source byte; first block of each segment */
     int record;
     int chunk_lines, max_lines, nul_seen, bad_bound;   /* lines given since the last clear, the most in one chunk; a NUL
                                                         * in a text given; a segment not on UTF-8 character boundaries */
@@ -74,8 +75,12 @@ static void fv_row(off_t a, off_t b, int32_t h){
     V.rr[V.n].top = V.y; V.rr[V.n].bot = V.y + h; V.fr[V.n].a = a; V.fr[V.n].b = b; V.n++;
     V.y += h + FV_GAP;
 }
+static void fv_blk(int32_t top, off_t start){
+    if(V.nblk == V.cblk){ V.cblk = V.cblk ? V.cblk * 2 : 256; V.bt = realloc(V.bt, sizeof *V.bt * V.cblk); V.bs = realloc(V.bs, sizeof *V.bs * V.cblk); assert(V.bt && V.bs); }
+    V.bt[V.nblk] = top; V.bs[V.nblk] = start; V.nblk++;
+}
 static int is_cont(off_t q){ return q < (off_t)M.n && ((unsigned char)M.p[q] & 0xC0) == 0x80; }
-static void fv_clear(void *v){ (void)v; V.n = 0; V.y = 0; V.nseg = 0; V.chunk_lines = 0; }
+static void fv_clear(void *v){ (void)v; V.n = 0; V.y = 0; V.nseg = 0; V.chunk_lines = 0; V.nblk = 0; }
 static int fv_append(void *v, const char *md, size_t n, off_t src, uint32_t len){
     (void)v;
     if(memchr(md, 0, n)) V.nul_seen++;
@@ -89,29 +94,33 @@ static int fv_append(void *v, const char *md, size_t n, off_t src, uint32_t len)
     }
     if(V.nseg) V.y += FV_SEG - FV_GAP;
     V.seg_top[V.nseg] = V.y;
+    V.sb[V.nseg] = V.nblk; int inblk = 0;
     off_t e = src + (off_t)len, p = src;
     while(p < e){
         off_t q = p; while(q < e && M.p[q] != '\n') q++;
         off_t s = p; while(s < q && (M.p[s] == ' ' || M.p[s] == '\t' || M.p[s] == '\r')) s++;
         if(s < q){
-            int32_t h = M.p[s] == '#' ? 2 * FV_ROW : FV_ROW;
-            for(off_t w = p; w < q; w += FV_WRAP) fv_row(w, w + FV_WRAP < q ? w + FV_WRAP : q, h);
-        }
+            if(!inblk){ fv_blk(V.y, p); inblk = 1; }
+            int32_t h = M.p[s] == '#' ? 2 * fv_rowh : fv_rowh;
+            for(off_t w = p; w < q; w += fv_wrap) fv_row(w, w + fv_wrap < q ? w + fv_wrap : q, h);
+        } else inblk = 0;
         p = q + 1;
     }
     V.seg_bot[V.nseg] = V.y > V.seg_top[V.nseg] ? V.y - FV_GAP : V.y;
     V.nseg++;
     return 0;
 }
-static int fv_end(void *v){ (void)v; V.y += FV_SEG - FV_GAP; fv_row(-1, -1, FV_ROW); return 0; }
+static int fv_end(void *v){ (void)v; V.y += FV_SEG - FV_GAP; fv_row(-1, -1, fv_rowh); return 0; }
 static int fv_finish(void *v, rdoc_layout_t *o){
     (void)v; o->rows = V.rr; o->nrows = V.n; o->height = V.y > 0 ? V.y - FV_GAP : 0;
+    V.sb[V.nseg] = V.nblk; o->blk_top = V.bt; o->seg_blk = V.sb;
     o->seg_top = V.seg_top; o->seg_bot = V.seg_bot; o->nseg = V.nseg; return 0;
 }
 static void fv_show(void *v, int32_t T, int32_t h){ (void)v; V.T = T; V.h = h; V.shown++; }
 static void fv_steps(void *v, int on){ (void)v; V.steps = on; }
 static void fv_destroy(void *v){ (void)v; }
-static rdoc_view_t FV = { FV_ROOM, fv_clear, fv_append, fv_end, fv_finish, fv_show, fv_steps, fv_destroy };   /* room: varied */
+static rdoc_view_t FV = { FV_ROOM, fv_clear, fv_append, fv_end, fv_finish, fv_show, fv_steps, fv_destroy, 4010 };   /* room: varied; key: see fv_layout */
+static void fv_layout(int wrap, int rowh){ fv_wrap = wrap; fv_rowh = rowh; FV.key = wrap * 100 + rowh; }
 
 static int last_ev = -1, last_err;
 static void cb(void *ctx, rdoc_ev_t ev, int err){ (void)ctx; last_ev = (int)ev; last_err = err; }
@@ -348,6 +357,98 @@ static int resume(const char *store, int pages){
     return tested > 0;
 }
 
+/* ---- 9: a saved page reopened under another layout starts at the top of its block ---- */
+/* the start of the block holding byte b in the resident layout: the last block start at or before b; -1 none */
+static off_t fv_block_start(off_t b){
+    off_t best = -1;
+    for(int j = 0; j < V.nblk; j++) if(V.bs[j] <= b) best = V.bs[j];
+    return best;
+}
+static int relayout(const char *store, int pages, int wrap2, int rowh2, int *moved){
+    int tested = 0, err;
+    for(int k = 1; k < pages; k += pages / 9 + 1){
+        unlink(store); fv_layout(40, 10);
+        rdoc_t *d = open_mem("/r.md", 1, store, &err); assert(d);
+        for(int i = 0; i < k; i++){ int r = rdoc_turn(d, 1); if(r == RDOC_AT_EDGE) break; pump(d); }
+        page_t want = page_now(d);
+        off_t bs = want.first >= 0 ? fv_block_start(want.first) : -1;
+        assert(rdoc_close(d) == 0);
+        fv_layout(wrap2, rowh2);
+        d = open_mem("/r.md", 1, store, &err); assert(d && err == RDOC_OK);
+        int cut0 = cut_rows;
+        page_t got = page_now(d);
+        if(want.first >= 0){
+            if(got.first != bs || cut_rows > cut0){
+                printf("  layout %d x %d after %d pages: shows %lld, the block of the saved first line %lld began at %lld\n", wrap2, rowh2, k,
+                       (long long)got.first, (long long)want.first, (long long)bs);
+                rdoc_close(d); fv_layout(40, 10); return 0;
+            }
+            if(got.first != want.first) (*moved)++;
+        }
+        int r = rdoc_turn(d, -1);
+        if(r != RDOC_AT_EDGE){
+            pump(d);
+            page_t pv = page_now(d);
+            for(off_t q = pv.last; q < got.first; q++) if(!blank(M.p[q])){ printf("  layout %d x %d after %d pages: Previous leaves byte %lld out\n", wrap2, rowh2, k, (long long)q); rdoc_close(d); fv_layout(40, 10); return 0; }
+            if(pv.last > got.first){ printf("  layout %d x %d after %d pages: Previous repeats bytes\n", wrap2, rowh2, k); rdoc_close(d); fv_layout(40, 10); return 0; }
+        }
+        rdoc_close(d); tested++;
+    }
+    fv_layout(40, 10);
+    return tested;
+}
+static void hex_path(char *out, const char *s){ for(; *s; s++){ snprintf(out, 3, "%02X", (unsigned char)*s); out += 2; } *out = 0; }
+/* a store with one hand-written line for /blocks.md, then open it under the live layout */
+static void reader5_case(const char *store, const char *fields, const char *what){
+    char hex[64], name[160]; int err; hex_path(hex, "/blocks.md");
+    FILE *f = fopen(store, "w"); assert(f);
+    fprintf(f, "#diskos-reader-v1\n%s\t%ld%s", hex, (long)M.n, fields); fclose(f);
+    fv_layout(40, 10);
+    rdoc_t *d = open_mem("/blocks.md", 1, store, &err);
+    snprintf(name, sizeof name, "a reader-5 position (%s) opens at the top of its segment, never past it", what);
+    CHECK(name, d && err == RDOC_OK && page_now(d).T == 0 && page_now(d).first == 0);
+    if(d) rdoc_close(d);
+}
+static void block_tests(const char *store){
+    char t[1024]; size_t n = 0; const size_t item_len = 90;   /* three rows each at 40 bytes a row: pages of two rows start inside items */
+    n += (size_t)snprintf(t + n, sizeof t - n, "Intro line.\n\n");
+    const char *items[] = { "one", "two", "three", "four" };
+    char three_s[] = "- three"; size_t three = 0;
+    for(int i = 0; i < 4; i++){
+        if(i == 2) three = n;
+        n += (size_t)snprintf(t + n, sizeof t - n, "- %s ", items[i]);
+        memset(t + n, 'a' + i, item_len); n += item_len;
+        n += (size_t)snprintf(t + n, sizeof t - n, "\n\n");
+    }
+    n += (size_t)snprintf(t + n, sizeof t - n, "End paragraph.\n");
+    assert(!memcmp(t + three, three_s, sizeof three_s - 1));
+    set_text(t, n);
+    int err; unlink(store);
+    FV.room = 2 * fv_rowh + FV_GAP; fv_layout(40, 10);
+    rdoc_t *d = open_mem("/blocks.md", 1, store, &err); assert(d);
+    int found = 0;
+    for(int i = 0; i < 40 && !found; i++){
+        page_t p = page_now(d);
+        if(p.first > (off_t)three && p.first < (off_t)three + 8 + (off_t)item_len) found = 1;
+        else { if(rdoc_turn(d, 1) == RDOC_AT_EDGE) break; pump(d); }
+    }
+    CHECK("a list in one segment: found a page that starts inside the third list item", found);
+    assert(rdoc_close(d) == 0);
+    fv_layout(25, 10);
+    int cut0 = cut_rows;
+    d = open_mem("/blocks.md", 1, store, &err); assert(d && err == RDOC_OK);
+    CHECK("a page inside a list item reopens at that item's start after a layout change", page_now(d).first == (off_t)three && cut_rows == cut0);
+    rdoc_close(d);
+    reader5_case(store, "\t1\t0\t0\t0\t999999\t1\t500\n", "9 fields, no layout key");
+    static rstore_t s;
+    assert(rstore_load(&s, store) == 0);
+    const rstore_ent_t *e = rstore_find(&s, "/blocks.md");
+    CHECK("... and is written back with the layout key", e && e->key == FV.key);
+    reader5_case(store, "\t1\t0\t0\t0\t999999\t1\n", "8 fields, no layout key");
+    FV.room = FV_ROOM; fv_layout(40, 10);
+    unlink(store);
+}
+
 /* ---- 5: the position file ---- */
 static int lines_in(const char *path){ FILE *f = fopen(path, "r"); if(!f) return -1; int n = 0, c; while((c = fgetc(f)) != EOF) if(c == '\n') n++; fclose(f); return n; }
 static void store_tests(const char *dir){
@@ -378,13 +479,17 @@ static void store_tests(const char *dir){
     fputs("#diskos-reader-v1\nZZ\t1\t2\t3\t0\t0\t0\t1\n", f);
     for(int i = 0; i < 5000; i++) fputc('A', f);
     fputs("\n2F632E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t9\n", f);                  /* /c.md: ten fields */
+    fputs("2F642E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t-1\t0\n", f);       /* /d.md: a negative layout key */
+    fputs("2F662E6D64\t10\t2\t3\t4\t5\t6\t7\t8\t1\t2\t3\n", f);   /* /f.md: twelve fields */
+    fputs("2F652E6D64\t10\t2\t3\t4\t5\t6\t7\t-1\t11624\t3\n", f); /* /e.md: eleven fields, no progress */
     fputs("2F612E6D64\t10\t2\t3\t4\t5\t6\t7\n2F622E6D64\t10\t2\t3\t4\t5\t6", f); fclose(f);
     d = open_mem("/y.md", 1, store, &err); rdoc_turn(d, 1); pump(d);
     CHECK("damaged position file: opens from the start", d && err == RDOC_OK);
     assert(rdoc_close(d) == 0);
     f = fopen(store, "r"); char buf[8192]; size_t n = fread(buf, 1, sizeof buf - 1, f); buf[n] = 0; fclose(f);
-    CHECK("damaged position file: good lines kept, bad dropped (a line of ten fields too)", strstr(buf, "2F612E6D64\t10") && !strstr(buf, "ZZ\t") &&
-          !strstr(buf, "2F632E6D64") && lines_in(store) == 3);
+    CHECK("damaged position file: good lines kept (8 and 11 fields), bad dropped (10 and 12 fields, a negative key)", strstr(buf, "2F612E6D64\t10") &&
+          strstr(buf, "2F652E6D64\t10\t2\t3\t4\t5\t6\t7\t-1\t11624\t3\n") && !strstr(buf, "ZZ\t") &&
+          !strstr(buf, "2F632E6D64") && !strstr(buf, "2F642E6D64") && !strstr(buf, "2F662E6D64") && lines_in(store) == 4);
     /* an unreadable file is never overwritten */
     if(geteuid() != 0){
         chmod(store, 0);
@@ -502,6 +607,7 @@ int main(void){
 #else
     int md = 1;
 #endif
+    fv_layout(40, 10);
     int eq = 0, allowed = 0, n = 0, clean = 0;
     DIR *dd = opendir(spec); assert(dd);
     struct dirent *de;
@@ -527,9 +633,14 @@ int main(void){
     CHECK("book: no short page before the last", short_pages == 0);
     char store[1024]; snprintf(store, sizeof store, "%s/diskos_reader.tsv", dir);
     CHECK("book: a saved page reopens as the same page; Previous from it leaves nothing out", resume(store, pages));
+    int moved = 0, t1 = relayout(store, pages, 25, 10, &moved), t2 = relayout(store, pages, 60, 10, &moved), t3 = relayout(store, pages, 40, 14, &moved);
+    CHECK("book: after a layout change a saved page reopens at the top of the block that held its first line (narrower, wider, taller rows); Previous from it leaves nothing out", t1 > 0 && t2 > 0 && t3 > 0);
+    printf("  layout change: %d reopened pages moved back to their block's top\n", moved);
+    CHECK("... some reopened pages moved back to their block's top", moved > 0);
     idle_tests(store, pages);
     shelf_tests(store, pages);
     store_tests(dir);
+    block_tests(store);
     hostile_tests();
     free(M.p);
     printf("%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);

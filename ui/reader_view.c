@@ -12,13 +12,16 @@
  * plus the line space, the last line space dropped), so line k starts at k * pitch; a spangroup with mixed fonts is
  * measured with lv_spangroup_set_max_lines(k) + lv_spangroup_get_expand_height (the height of its first k lines). A
  * label (code blocks) has the same pitch for every line (lv_label.c). Anything else without children (a rule) is one
- * row. */
+ * row. A block is one child of a segment's widget (a paragraph, heading, list item, block quote, code block or rule); its top is
+ * reported with the rows, for reopening a saved page at the top of its block after the layout changed. */
 #include "screens.h"
 #include "theme.h"
 #include "theme_kit.h"
 #include "sdio.h"
 #include "reader_doc_int.h"
 #include "reader_store.h"
+#include "reader_look.h"
+#include "config.h"
 #include "lv_markdown.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -33,6 +36,8 @@
 #define RV_END_TEXT  "End of book"          /* the last page's final row */
 #define RV_LEADING_X2 3                     /* body line pitch = 1.5 x the font size (book leading), in halves */
 #define RV_PARA_EXTRA 10                    /* a paragraph break is this much more than a line break */
+/* part of the layout key: raise it with any change that moves rows at the same size and pitch (fonts, spacing, page width, lv_markdown) */
+#define RV_LAYOUT_REV 1
 
 /* ---- the SD source ------------------------------------------------------------------------------------------------- */
 typedef struct { char path[1024]; int64_t size, mt_s, mt_ns; } rv_file_t;
@@ -64,34 +69,54 @@ typedef struct {
     lv_obj_t *seg[RDOC_SEGS];
     int32_t seg_top[RDOC_SEGS], seg_bot[RDOC_SEGS];
     rdoc_row_t *rows; int nrows, cap;
+    int32_t *blk; int nblk, blk_cap; int seg_blk[RDOC_SEGS + 1];
     lv_timer_t *timer; rdoc_t *doc;
     lv_markdown_style_t style;
     rv_file_t file;
 } rv_t;
 static rv_t *g_rv;                          /* the open view (one document at a time); host checks read it */
 
-/* the body font's size in px: ui_font_user(16) is 14 / 16 / 18 at Settings > Display > Font Size Small / Medium / Large
- * (ui.c ui_font_user) */
-static int body_px(void){ int fs = theme_font_size(); return fs == 0 ? 14 : fs == 2 ? 18 : 16; }
-static void style_init(lv_markdown_style_t *s){
+/* ---- the Reader's look ---- */
+LV_FONT_DECLARE(font_reader_14) LV_FONT_DECLARE(font_reader_16) LV_FONT_DECLARE(font_reader_18) LV_FONT_DECLARE(font_reader_20)
+LV_FONT_DECLARE(font_reader_22) LV_FONT_DECLARE(font_reader_24) LV_FONT_DECLARE(font_reader_26) LV_FONT_DECLARE(font_reader_28)
+int rlook_px(void){ int px = cfg_get_int(RLOOK_CFG_PX, 16); return px == 14 || px == 16 || px == 18 || px == 20 || px == 22 ? px : 16; }
+const lv_font_t *rlook_font(int px){
+    static const lv_font_t *const SRC[8] = { &font_reader_14, &font_reader_16, &font_reader_18, &font_reader_20,
+                                             &font_reader_22, &font_reader_24, &font_reader_26, &font_reader_28 };
+    static lv_font_t f[8];                                     /* copies: .fallback is set on non-const fonts (ui.c) */
+    int i = px <= 14 ? 0 : px >= 28 ? 7 : (px - 14) / 2;
+    if(!f[i].get_glyph_dsc){ f[i] = *SRC[i]; f[i].fallback = ui_font_intl(14 + 2 * i); }
+    return &f[i];
+}
+void rlook_next_px(void){ int px = rlook_px(); cfg_set_int(RLOOK_CFG_PX, px >= 22 ? 14 : px + 2); }
+int  rlook_white(void){ return cfg_get_int(RLOOK_CFG_PAGE, 0) == 1; }
+void rlook_toggle_page(void){ cfg_set_int(RLOOK_CFG_PAGE, rlook_white() ? 0 : 1); }
+/* The page's colours come from the fixed black and white (the same in every theme), so they read on the page whatever the
+ * device's dark or light setting. None equals Disco's SURFACE or SURFACE_RAISED, which disco.c glass_walk would make translucent. */
+lv_color_t rlook_paper(void){ return rlook_white() ? TC(FIXED_MEDIA_WHITE) : TC(FIXED_MEDIA_BLACK); }
+lv_color_t rlook_ink(lv_opa_t opa){
+    lv_color_t ink = rlook_white() ? TC(FIXED_MEDIA_BLACK) : TC(FIXED_MEDIA_WHITE);
+    return opa >= LV_OPA_COVER ? ink : theme_color_mix(ink, rlook_paper(), opa);
+}
+static void style_init(lv_markdown_style_t *s, int px){
     lv_markdown_style_init(s);
-    s->body_font = ui_font_user(16);                           /* follows Settings > Display > Font Size */
-    s->body_color = TC(TEXT_PRIMARY);
+    s->body_font = rlook_font(px);
+    s->body_color = rlook_ink(LV_OPA_COVER);
     /* book leading: line pitch (font line height + line space) = 1.5 x the font size, never less than the font's own
-     * line height. Montserrat 14 / 16 / 18 have line heights 20 / 24 / 21 (lvgl/src/font): line space 1 / 0 / 6. */
-    int32_t pitch = (body_px() * RV_LEADING_X2 + 1) / 2, lh = lv_font_get_line_height(s->body_font);
+     * line height. The Reader faces' line heights stay at or under 1.5 x the size, else the pitch is the line height. */
+    int32_t pitch = (px * RV_LEADING_X2 + 1) / 2, lh = lv_font_get_line_height(s->body_font);
     s->line_spacing = pitch > lh ? pitch - lh : 0;
     s->paragraph_spacing = s->line_spacing + RV_PARA_EXTRA;
-    static const int H[6] = { 22, 20, 18, 18, 16, 16 };        /* ui_font_cjk has 16, 18, 20 and 22 */
-    for(int i = 0; i < 6; i++){ s->heading_font[i] = ui_font_cjk(H[i]); s->heading_color[i] = TC(TEXT_PRIMARY); }
+    static const int H[6] = { 6, 4, 2, 2, 0, 0 };   /* headings: px above the body, H1 to H6 (body 16: 22 20 18 18 16 16, as reader-5) */
+    for(int i = 0; i < 6; i++){ s->heading_font[i] = rlook_font(px + H[i]); s->heading_color[i] = rlook_ink(LV_OPA_COVER); }
     s->bold_font = s->italic_font = s->bold_italic_font = NULL;   /* letter spacing, a softer colour: one font per block */
-    s->italic_color = TC(TEXT_SECONDARY);
+    s->italic_color = rlook_ink(RLOOK_SOFT);
     s->code_font = NULL;                                       /* the body font */
-    s->code_color = TC(TEXT_SECONDARY);
-    s->code_bg_color = TC(SURFACE_STRONG);
-    s->code_block_bg_color = TC(SURFACE_STRONG);               /* not SURFACE / SURFACE_RAISED: disco.c glass_walk */
-    s->blockquote_border_color = TC(BORDER_STRONG);
-    s->hr_color = TC(BORDER);
+    s->code_color = rlook_ink(RLOOK_SOFT);
+    s->code_bg_color = rlook_ink(RLOOK_CODEBG);
+    s->code_block_bg_color = rlook_ink(RLOOK_CODEBG);
+    s->blockquote_border_color = rlook_ink(RLOOK_QUOTE);
+    s->hr_color = rlook_ink(RLOOK_RULE);
 }
 
 static int add_row(rv_t *v, int32_t top, int32_t bot){
@@ -103,6 +128,17 @@ static int add_row(rv_t *v, int32_t top, int32_t bot){
         v->rows = r; v->cap = nc;
     }
     v->rows[v->nrows].top = top; v->rows[v->nrows].bot = bot; v->nrows++;
+    return 0;
+}
+static int add_blk(rv_t *v, int32_t top){
+    if(v->nblk == v->blk_cap){
+        if(v->blk_cap >= RV_ROWS_MAX) return RDOC_E_READ;
+        int nc = v->blk_cap ? v->blk_cap * 2 : 256;
+        int32_t *b = realloc(v->blk, sizeof *b * (size_t)nc);
+        if(!b) return RDOC_E_NOMEM;
+        v->blk = b; v->blk_cap = nc;
+    }
+    v->blk[v->nblk++] = top;
     return 0;
 }
 /* the bottoms of a spangroup's lines below its content top, measured line by line; the number of lines */
@@ -167,7 +203,7 @@ static int row_cmp(const void *a, const void *b){ const rdoc_row_t *x = a, *y = 
 static void v_clear(void *p){
     rv_t *v = p;
     lv_obj_clean(v->col);
-    v->nseg = 0; v->nrows = 0;
+    v->nseg = 0; v->nrows = 0; v->nblk = 0;
     lv_obj_set_y(v->col, 0);
 }
 static int v_append(void *p, const char *md, size_t n, off_t src, uint32_t len){
@@ -189,7 +225,7 @@ static int v_append_end(void *p){
     lv_label_set_text(l, RV_END_TEXT);
     lv_obj_set_width(l, lv_pct(100));
     lv_obj_set_style_text_font(l, TF(UI_16), 0);
-    lv_obj_set_style_text_color(l, TC(TEXT_SECONDARY), 0);
+    lv_obj_set_style_text_color(l, rlook_ink(RLOOK_SOFT), 0);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     return 0;
 }
@@ -202,12 +238,25 @@ static int v_finish(void *p, rdoc_layout_t *out){
         lv_area_t a; lv_obj_get_coords(v->seg[i], &a);
         v->seg_top[i] = a.y1 - c.y1; v->seg_bot[i] = a.y2 + 1 - c.y1;
     }
+    v->nblk = 0;
+    for(int i = 0; i < v->nseg; i++){
+        v->seg_blk[i] = v->nblk;
+        uint32_t n = lv_obj_get_child_count(v->seg[i]);
+        for(uint32_t k = 0; k < n; k++){
+            lv_obj_t *b = lv_obj_get_child(v->seg[i], (int32_t)k);
+            if(lv_obj_has_flag(b, LV_OBJ_FLAG_HIDDEN)) continue;
+            lv_area_t a; lv_obj_get_coords(b, &a);
+            int r = add_blk(v, a.y1 - c.y1); if(r) return r;
+        }
+    }
+    v->seg_blk[v->nseg] = v->nblk;
     int r = walk(v, v->col, c.y1);
     if(r) return r;
     for(int i = 1; i < v->nrows; i++) if(v->rows[i].top < v->rows[i - 1].top){ qsort(v->rows, (size_t)v->nrows, sizeof v->rows[0], row_cmp); break; }
     out->rows = v->rows; out->nrows = v->nrows;
     out->height = lv_area_get_height(&c);
     out->seg_top = v->seg_top; out->seg_bot = v->seg_bot; out->nseg = v->nseg;
+    out->blk_top = v->blk; out->seg_blk = v->seg_blk;
     return 0;
 }
 static void v_show(void *p, int32_t top, int32_t h){
@@ -226,6 +275,7 @@ static void v_destroy(void *p){
     if(v->timer) lv_timer_delete(v->timer);
     lv_obj_delete(v->clip);
     free(v->rows);
+    free(v->blk);
     if(g_rv == v) g_rv = NULL;
     free(v);
 }
@@ -243,10 +293,11 @@ rdoc_t *rdoc_open(const char *path, struct lv_obj_t *window, rdoc_cb cb, void *c
     sd_io_end();
     if(!ok){ free(v); *err = RDOC_E_OPEN; return NULL; }
     v->file.size = (int64_t)st.st_size; v->file.mt_s = (int64_t)st.st_mtim.tv_sec; v->file.mt_ns = (int64_t)st.st_mtim.tv_nsec;
-    style_init(&v->style);
+    int px = rlook_px(); style_init(&v->style, px);
     lv_obj_remove_flag(window, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_update_layout(window);
     v->ops = RV_OPS;
+    v->ops.key = RV_LAYOUT_REV * 10000 + px * 100 + lv_font_get_line_height(v->style.body_font) + v->style.line_spacing;
     v->ops.room = lv_obj_get_content_height(window);
     v->clip = lv_obj_create(window); lv_obj_remove_style_all(v->clip);
     lv_obj_set_size(v->clip, lv_pct(100), 0);

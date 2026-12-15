@@ -352,6 +352,7 @@ static const dsec_t SEC[] = {
     { "stats",     "Stats",     IC_STATS,           SCR_APPLAND,   stats_landing,     0 },
     { "apps",      "Apps",      IC_APPS,            SCR_APPSHELF,  appshelf_open,     0 },
     { "songsphere", "SongSphere", IC_SPHERE,         SCR_APPLAND,   sphere_ui_landing,    0 },
+    { "reader",    "Reader",    LV_SYMBOL_FILE,      SCR_APPLAND,   reader_landing,    0 },
 };
 #define NSEC ((int)(sizeof SEC / sizeof SEC[0]))
 #define MAXM 10                                    /* the picker holds at most ten (the dots must fit) */
@@ -380,7 +381,7 @@ static int menu_has_screen(int scr) {
     return 0;
 }
 /* parse cfg "disco_menu": unknown and duplicate ids are skipped, missing protected ones come back (never locked out) */
-static const char CODE[] = "mlsoceFaudbwrgqMRBSAP";                /* one letter per SEC[] entry, same order (digits: apps) */
+static const char CODE[] = "mlsoceFaudbwrgqMRBSAPk";               /* one letter per SEC[] entry, same order (digits: apps) */
 static void menu_load(void) {
     menu_apps_scan();
     char buf[256];
@@ -839,11 +840,6 @@ static void go_section(int idx, int dir) {
             onboarding_discovered(HINT_NAV);
             return;
         }
-        if (!strcmp(app->exec, APP_BUILTIN_READER)) {
-            reader_landing();
-            if (screen_current() == SCR_APPLAND) onboarding_discovered(HINT_NAV);
-            return;
-        }   /* its tagline names the book read last */
         applanding_icon(app->icon);
         applanding_show(app->name, app->tagline, app->about, app->button, app->exec);
         if (screen_current() == SCR_APPLAND) onboarding_discovered(HINT_NAV);

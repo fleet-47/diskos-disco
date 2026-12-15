@@ -244,6 +244,7 @@ static void clock_tick(lv_timer_t *t) {
     strftime(date, sizeof date, "%a %d %b", &lt);
     home_set_clock(hm, date);
     saver_set_clock(hm, date);
+    reader_set_clock(hm);
 }
 void ui_clock_refresh(void) {
     clock_tick(NULL);

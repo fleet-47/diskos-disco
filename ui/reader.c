@@ -48,6 +48,7 @@
 #define RD_PCT_X       120
 #define RD_PCT_Y       306
 #define RD_PCT_W       120
+#define RD_CLOCK_Y     34                      /* the time, in the band above the text: the progress band mirrored */
 #define RD_ZONE_SPLIT  126                     /* the tap zones, full height: x < 126 (35%) Previous, the rest Next */
 #define RD_LAND_TAG_W  260                     /* the landing page's tagline width (roulette.c applanding) */
 #define RD_LAND_ABOUT  "Opens Markdown (.md) files.\nYour music keeps playing."   /* as the Apps screen's entry (appshelf.c) */
@@ -58,6 +59,7 @@ static char        g_dir[RD_MAXPATH];
 static rd_entry_t *g_ent;
 static int         g_nent, g_ent_cap;
 static lv_obj_t   *g_root, *g_title, *g_list, *g_doc, *g_pct, *g_zone[2];
+static lv_obj_t   *g_clock;                    /* the time, shown while a file is open */
 static lv_obj_t   *g_page;                     /* the page: opaque, the whole screen, while a file is open */
 #define RD_HDR_MAX     16
 static lv_obj_t   *g_hdr[RD_HDR_MAX];          /* the header's objects, taken when it is built (themes may reorder */
@@ -283,6 +285,10 @@ static void report(int err){
     default:             ui_toast("Couldn't read file"); break;
     }
 }
+/* the wall clock, as main.c's clock_tick formats it for every screen (12- or 24-hour by the device setting) */
+void reader_set_clock(const char *t){
+    if(g_clock && strcmp(lv_label_get_text(g_clock), t)) lv_label_set_text(g_clock, t);
+}
 static int g_hint;                              /* offer the tap-zone hint when the open book's first page is shown */
 static void pct_update(void){
     int p = g_rd ? rdoc_permille(g_rd) : -1;
@@ -332,6 +338,7 @@ static void doc_close(int save){
 static void list_show(void){
     lv_obj_add_flag(g_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(g_doc, LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(g_clock, LV_OBJ_FLAG_HIDDEN);
     header_show(1);
     lv_obj_add_flag(g_zone[0], LV_OBJ_FLAG_HIDDEN); lv_obj_add_flag(g_zone[1], LV_OBJ_FLAG_HIDDEN);
     if(lv_obj_has_flag(g_list, LV_OBJ_FLAG_HIDDEN)){            /* back from a file: its rows again, where they were */
@@ -369,6 +376,9 @@ static int doc_open(const char *name){
     lv_obj_set_style_bg_color(g_page, rlook_paper(), 0); lv_obj_set_style_text_color(g_pct, rlook_ink(RLOOK_SOFT), 0);
     lv_obj_remove_flag(g_page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(g_doc, LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_text_color(g_clock, rlook_ink(RLOOK_SOFT), 0);
+    ui_clock_refresh();                                        /* the time now, not the last 10 s tick's */
+    lv_obj_remove_flag(g_clock, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(g_zone[0], LV_OBJ_FLAG_HIDDEN); lv_obj_remove_flag(g_zone[1], LV_OBJ_FLAG_HIDDEN);
     char shown[RD_NAMELEN]; book_name(shown, sizeof shown, name);
     theme_title_text(g_title, shown);
@@ -453,6 +463,12 @@ void reader_create(lv_obj_t *root){
     lv_obj_set_style_text_align(g_pct, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(g_pct, RD_PCT_W); lv_obj_set_pos(g_pct, RD_PCT_X, RD_PCT_Y);
     lv_obj_add_flag(g_pct, LV_OBJ_FLAG_HIDDEN);
+    g_clock = lv_label_create(root);                           /* the time, in the band above the text */
+    lv_label_set_text(g_clock, "");
+    lv_obj_set_style_text_font(g_clock, TF(UI_14), 0); lv_obj_set_style_text_color(g_clock, TC(TEXT_SECONDARY), 0);
+    lv_obj_set_style_text_align(g_clock, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_width(g_clock, RD_PCT_W); lv_obj_set_pos(g_clock, RD_PCT_X, RD_CLOCK_Y);
+    lv_obj_add_flag(g_clock, LV_OBJ_FLAG_HIDDEN);
     g_doc = lv_obj_create(root);                               /* the page area; the document fills it */
     lv_obj_remove_style_all(g_doc);
     lv_obj_set_pos(g_doc, RD_PAGE_X, RD_PAGE_Y); lv_obj_set_size(g_doc, RD_PAGE_W, RD_PAGE_H);
@@ -512,3 +528,4 @@ int  reader_test_turn(int dir){ return turn(dir); }
 int  reader_test_open_doc(void){ return g_rd != NULL; }
 lv_obj_t *reader_test_progress_label(void){ return g_pct; }
 lv_obj_t *reader_test_page(void){ return g_page; }
+lv_obj_t *reader_test_clock_label(void){ return g_clock; }
